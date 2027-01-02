@@ -14,17 +14,26 @@ import "./active-doctor-hours.css";
 
 const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 const fields = [
-  ["from_time", "start", "time", "from"],
-  ["to_time", "end", "time", "to"],
-  ["duration", "duration", "number", "duration"],
-  ["maximum_appointments", "capacity", "number", "maximum"],
+  ["from_time", "start", "from"],
+  ["to_time", "end", "to"],
 ] as const;
-const emptySlot = { day: "", from_time: "", to_time: "", duration: "", maximum_appointments: "" };
-type Draft = typeof emptySlot;
+type Draft = {
+  weekdays: ActiveSlot["day"][];
+  createSlots: boolean;
+  from_time: string;
+  to_time: string;
+  duration: string;
+  maximum: string | null;
+};
+const emptyDraft: Draft = {
+  weekdays: [], createSlots: true, from_time: "09:00", to_time: "12:00", duration: "15", maximum: null,
+};
 type Pending = "searching" | "reading" | "saving";
-type Failure = Exclude<Awaited<ReturnType<typeof addActiveSlot>>["kind"], "ready"> | "overlap" | "badSlot";
+type Failure = Exclude<Awaited<ReturnType<typeof addActiveSlot>>["kind"], "ready"> | "badSlot";
 type Addition = Parameters<typeof addActiveSlot>[0];
+type Review = { addition: Addition | null; rows: ActiveSlot[]; omitted: ActiveSlot[] };
 type Selection = ActiveHours["schedules"][number];
+const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 function scheduleKey(entry: Selection, entries: Selection[]) {
   return entries.filter(({ schedule }) => schedule === entry.schedule).length === 1
@@ -36,36 +45,77 @@ function minutes(value: string) {
   return Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
 }
 
-function validSlot(draft: Draft): ActiveSlot | null {
-  const day = days.find((value) => value === draft.day);
-  const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+function clock(value: number) {
+  return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+}
+
+function suggestedMaximum(draft: Draft) {
   const duration = Number(draft.duration);
-  const maximum = Number(draft.maximum_appointments);
-  if (!day || !time.test(draft.from_time) || !time.test(draft.to_time) ||
-    !Number.isFinite(duration) || duration <= 0 ||
-    !Number.isSafeInteger(maximum) || maximum <= 0 ||
-    duration * maximum > minutes(draft.to_time) - minutes(draft.from_time)) return null;
-  return { day, from_time: draft.from_time, to_time: draft.to_time, duration, maximum_appointments: maximum };
+  if (!time.test(draft.from_time) || !time.test(draft.to_time) || !Number.isFinite(duration) || duration <= 0) return "";
+  const maximum = Math.floor((minutes(draft.to_time) - minutes(draft.from_time)) / duration);
+  return maximum > 0 && Number.isSafeInteger(maximum) ? String(maximum) : "";
+}
+
+function draftRows(draft: Draft): ActiveSlot[] {
+  const { from_time, to_time } = draft;
+  const duration = Number(draft.duration);
+  if (!draft.weekdays.length || !time.test(from_time) || !time.test(to_time) ||
+    !Number.isFinite(duration) || duration <= 0) return [];
+
+  const start = minutes(from_time);
+  const end = minutes(to_time);
+  const weekdays = days.filter((day) => draft.weekdays.includes(day));
+  if (!draft.createSlots) {
+    const maximum = Number(draft.maximum ?? suggestedMaximum(draft));
+    if (!Number.isSafeInteger(maximum) || maximum <= 0 || duration * maximum > end - start) return [];
+    return weekdays.map((day) => ({ day, from_time, to_time, duration, maximum_appointments: maximum }));
+  }
+
+  if (!Number.isSafeInteger(duration)) return [];
+  return weekdays.flatMap((day) => {
+    const rows: ActiveSlot[] = [];
+    for (let from = start; from + duration <= end; from += duration) {
+      rows.push({
+        day, from_time: clock(from), to_time: clock(from + duration),
+        duration: 0, maximum_appointments: 0,
+      });
+    }
+    return rows;
+  });
 }
 
 function SlotDetails({ slot }: { slot: ActiveSlot }) {
   const { t } = useTranslation();
+  const timed = slot.maximum_appointments === 0;
   return (
-    <p className="active-hours-slot">{t("activeHours.slotDetails", {
+    <p className="active-hours-slot">{t(timed ? "activeHours.timedDetails" : "activeHours.slotDetails", {
       day: t(`ownerHours.day.${slot.day}`),
       from: slot.from_time,
       to: slot.to_time,
-      duration: slot.duration,
+      duration: timed ? minutes(slot.to_time) - minutes(slot.from_time) : slot.duration,
       maximum: slot.maximum_appointments,
     })}</p>
   );
+}
+
+function SlotList({ rows, label }: { rows: ActiveSlot[]; label?: string }) {
+  const list = (
+    <ul className="active-hours-list" role="list">
+      {rows.map((slot, index) => (
+        <li key={`${slot.day}-${slot.from_time}-${index}`}><SlotDetails slot={slot} /></li>
+      ))}
+    </ul>
+  );
+  return label && rows.length > 8
+    ? <div className="active-hours-list-scroll" role="group" aria-label={label} tabIndex={0}>{list}</div>
+    : list;
 }
 
 export function ActiveDoctorHours() {
   const { t } = useTranslation();
   const panelId = useId();
   const queryField = useRef<HTMLInputElement>(null);
-  const editDay = useRef<HTMLSelectElement>(null);
+  const editDay = useRef<HTMLInputElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const savedMessage = useRef<HTMLParagraphElement>(null);
   const request = useRef<AbortController | null>(null);
@@ -78,8 +128,9 @@ export function ActiveDoctorHours() {
   const [doctor, setDoctor] = useState("");
   const [hours, setHours] = useState<ActiveHours | null>(null);
   const [schedule, setSchedule] = useState("");
-  const [draft, setDraft] = useState<Draft>(emptySlot);
-  const [review, setReview] = useState<Addition | null>(null);
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const [review, setReview] = useState<Review | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [saved, setSaved] = useState(false);
@@ -107,9 +158,14 @@ export function ActiveDoctorHours() {
   );
 
   function resetDraft() {
-    setDraft(emptySlot);
+    setDraft(emptyDraft);
     setReview(null);
     setSaved(false);
+  }
+
+  function updateDraft(change: Partial<Draft>) {
+    setDraft((previous) => ({ ...previous, ...change }));
+    setFailure(null);
   }
 
   function clearSelection() {
@@ -130,7 +186,7 @@ export function ActiveDoctorHours() {
 
   async function runRequest<T>(
     stage: Pending,
-    load: (signal: AbortSignal) => Promise<{ kind: "ready"; value: T } | { kind: Exclude<Failure, "overlap" | "badSlot"> }>,
+    load: (signal: AbortSignal) => Promise<{ kind: "ready"; value: T } | { kind: Exclude<Failure, "badSlot"> }>,
     onReady: (value: T, isCurrent: () => boolean) => void,
   ) {
     request.current?.abort();
@@ -184,31 +240,39 @@ export function ActiveDoctorHours() {
       setFailure("expired");
       return;
     }
-    const slot = validSlot(draft);
-    if (!slot) {
+    const candidates = draftRows(draft);
+    if (!candidates.length) {
       setFailure("badSlot");
       return;
     }
-    if (hours.schedules.some(({ slots }) => slots.some((old) =>
-      old.day === slot.day && minutes(old.from_time) < minutes(slot.to_time) &&
-      minutes(slot.from_time) < minutes(old.to_time)
-    ))) {
-      setFailure("overlap");
-      return;
+    const loaded = hours.schedules.flatMap(({ slots }) => slots);
+    const rows: ActiveSlot[] = [];
+    const omitted: ActiveSlot[] = [];
+    for (const slot of candidates) {
+      const overlaps = loaded.some((old) => old.day === slot.day &&
+        old.from_time < slot.to_time && slot.from_time < old.to_time);
+      (overlaps ? omitted : rows).push(slot);
     }
+    const target = { practitioner: hours.practitioner, schedule: selected.schedule, unit: selected.unit, version: selected.version };
+    const first = rows[0];
+    const addition = !first ? null
+      : !draft.createSlots && rows.length === 1 ? { ...target, slot: first }
+        : { ...target, slots: rows };
     setFailure(null);
-    setReview({ practitioner: hours.practitioner, schedule: selected.schedule, unit: selected.unit, version: selected.version, slot });
+    setAcknowledged(false);
+    setReview({ addition, rows, omitted });
   }
 
   async function confirm() {
-    if (!review || writing.current) return;
+    if (!review?.addition || (review.omitted.length > 0 && !acknowledged) || writing.current) return;
+    const { addition } = review;
     if (!currentHours.current?.()) {
       clearSelection();
       setFailure("expired");
       return;
     }
-    if (hours?.practitioner !== review.practitioner || !selected ||
-      selected.schedule !== review.schedule || selected.unit !== review.unit || selected.version !== review.version) {
+    if (hours?.practitioner !== addition.practitioner || !selected ||
+      selected.schedule !== addition.schedule || selected.unit !== addition.unit || selected.version !== addition.version) {
       clearSelection();
       setFailure("conflict");
       return;
@@ -217,8 +281,8 @@ export function ActiveDoctorHours() {
     currentHours.current = null;
     let confirmed = false;
     try {
-      await runRequest("saving", (signal) => addActiveSlot(review, signal, selected.slots), (value, isCurrent) => {
-        if (value.practitioner !== review.practitioner) {
+      await runRequest("saving", (signal) => addActiveSlot(addition, signal, selected.slots), (value, isCurrent) => {
+        if (value.practitioner !== addition.practitioner) {
           setFailure("uncertain");
           return;
         }
@@ -229,7 +293,7 @@ export function ActiveDoctorHours() {
       });
     } finally {
       setReview(null);
-      setDraft(emptySlot);
+      setDraft(emptyDraft);
       if (!confirmed) clearSelection();
       writing.current = false;
     }
@@ -345,13 +409,8 @@ export function ActiveDoctorHours() {
                 <section className="active-hours-current" aria-labelledby={`${panelId}-current`}>
                   <h3 id={`${panelId}-current`}>{t("activeHours.current")}</h3>
                   <p className="active-hours-context"><strong>{selected.unit}</strong> · {selected.schedule}</p>
-                  {slots.length ? (
-                    <ul className="active-hours-list" role="list">
-                      {slots.map((slot, index) => (
-                        <li key={`${slot.day}-${slot.from_time}-${index}`}><SlotDetails slot={slot} /></li>
-                      ))}
-                    </ul>
-                  ) : <p className="pc-note">{t("activeHours.noSlots")}</p>}
+                  {slots.length ? <SlotList rows={slots} label={t("activeHours.current")} />
+                    : <p className="pc-note">{t("activeHours.noSlots")}</p>}
                 </section>
 
                 <section className="active-hours-add" aria-labelledby={`${panelId}-add`}>
@@ -365,17 +424,40 @@ export function ActiveDoctorHours() {
                   ) : review ? (
                     <>
                       <h3 id={`${panelId}-add`} ref={reviewHeading} tabIndex={-1}>{t("activeHours.reviewTitle")}</h3>
-                      <p className="active-hours-context">{hours.name} · {hours.practitioner}<br />{review.unit} · {review.schedule}</p>
-                      <SlotDetails slot={review.slot} />
-                      <p className="pc-note">{t("activeHours.preserve")}</p>
+                      <p className="active-hours-context">{hours.name} · {hours.practitioner}<br />{selected.unit} · {selected.schedule}</p>
+                      {review.rows.length > 0 && (
+                        <>
+                          <h4>{t("activeHours.reviewRows", { count: review.rows.length })}</h4>
+                          {draft.createSlots && <p className="pc-note">{t("activeHours.timedReview")}</p>}
+                          <SlotList rows={review.rows} label={t("activeHours.reviewRows", { count: review.rows.length })} />
+                          <p className="pc-note">{t("activeHours.preserve")}</p>
+                        </>
+                      )}
+                      {review.omitted.length > 0 && (
+                        <div className="active-hours-omitted">
+                          <h4>{t("activeHours.omittedRows", { count: review.omitted.length })}</h4>
+                          <SlotList rows={review.omitted} label={t("activeHours.omittedRows", { count: review.omitted.length })} />
+                          {review.rows.length ? (
+                            <label className="active-hours-check">
+                              <input type="checkbox" checked={acknowledged} disabled={saving}
+                                onChange={(event) => setAcknowledged(event.target.checked)} />
+                              <span>{t("activeHours.acknowledge")}</span>
+                            </label>
+                          ) : <p className="pc-note" role="alert">{t("activeHours.error.overlap")}</p>}
+                        </div>
+                      )}
                       <div className="active-hours-actions">
                         <Button disabled={saving} onClick={() => {
                           editingAgain.current = true;
                           setReview(null);
                         }}>{t("activeHours.edit")}</Button>
-                        <Button variant="primary" data-testid="active-hours-confirm" disabled={saving} onClick={() => void confirm()}>
-                          {t(saving ? "activeHours.saving" : "activeHours.confirm")}
-                        </Button>
+                        {review.addition && (
+                          <Button variant="primary" data-testid="active-hours-confirm"
+                            disabled={saving || (review.omitted.length > 0 && !acknowledged)}
+                            onClick={() => void confirm()}>
+                            {t(saving ? "activeHours.saving" : "activeHours.confirm")}
+                          </Button>
+                        )}
                       </div>
                     </>
                   ) : currentHours.current && (
@@ -383,35 +465,65 @@ export function ActiveDoctorHours() {
                       <h3 id={`${panelId}-add`}>{t("activeHours.add")}</h3>
                       <p className="pc-note">{t("activeHours.weekly")}</p>
                       <form className="active-hours-editor" onSubmit={prepare} noValidate>
-                        <label className="pc-field active-hours-day">
-                          <span className="pc-field__label">{t("ownerHours.day")}</span>
-                          <select ref={editDay} data-testid="active-hours-day" value={draft.day} required
-                            onChange={(event) => {
-                              setDraft({ ...draft, day: event.target.value });
-                              setFailure(null);
-                            }}>
-                            <option value="">{t("activeHours.chooseDay")}</option>
-                            {days.map((day) => <option key={day} value={day}>{t(`ownerHours.day.${day}`)}</option>)}
-                          </select>
-                        </label>
-                        {fields.map(([field, label, type, testId]) => (
+                        <fieldset className="active-hours-days">
+                          <legend className="pc-field__label">{t("activeHours.days")}</legend>
+                          <div className="active-hours-day-options">
+                            {days.map((day) => (
+                              <label className="active-hours-check" key={day}>
+                                <input type="checkbox" checked={draft.weekdays.includes(day)}
+                                  ref={day === (draft.weekdays[0] ?? days[0]) ? editDay : undefined}
+                                  onChange={(event) => updateDraft({
+                                    weekdays: event.target.checked
+                                      ? [...draft.weekdays, day]
+                                      : draft.weekdays.filter((value) => value !== day),
+                                  })} />
+                                <span>{t(`ownerHours.day.${day}`)}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </fieldset>
+                        {fields.map(([field, label, testId]) => (
                           <label className="pc-field" key={field}>
                             <span className="pc-field__label">{t(`ownerHours.${label}`)}</span>
                             <input
-                              type={type}
+                              type="time"
                               required
-                              step={field === "duration" ? "any" : undefined}
                               data-testid={`active-hours-${testId}`}
                               value={draft[field]}
-                              onChange={(event) => {
-                                setDraft({ ...draft, [field]: event.target.value });
-                                setFailure(null);
-                              }}
+                              onChange={(event) => updateDraft({ [field]: event.target.value })}
                             />
                           </label>
                         ))}
-                        {(failure === "badSlot" || failure === "overlap") && (
-                          <p className="active-hours-inline-error" role="alert">{t(`activeHours.error.${failure}`)}</p>
+                        <div className="active-hours-mode">
+                          <label className="active-hours-check">
+                            <input type="checkbox" checked={draft.createSlots} aria-describedby={`${panelId}-mode`}
+                              onChange={(event) => updateDraft({ createSlots: event.target.checked })} />
+                            <span>{t("activeHours.createSlots")}</span>
+                          </label>
+                          <p className="pc-note" id={`${panelId}-mode`}>
+                            {t(draft.createSlots ? "activeHours.timedHint" : "activeHours.queueHint")}
+                          </p>
+                        </div>
+                        <label className="pc-field">
+                          <span className="pc-field__label">
+                            {t(draft.createSlots ? "activeHours.intervalLength" : "ownerHours.duration")}
+                          </span>
+                          <input type="number" required step={draft.createSlots ? 1 : "any"}
+                            data-testid="active-hours-duration" value={draft.duration}
+                            onChange={(event) => updateDraft({ duration: event.target.value })} />
+                        </label>
+                        {!draft.createSlots && (
+                          <label className="pc-field">
+                            <span className="pc-field__label">{t("ownerHours.capacity")}</span>
+                            <input type="number" required data-testid="active-hours-maximum"
+                              value={draft.maximum ?? suggestedMaximum(draft)}
+                              onChange={(event) => updateDraft({ maximum: event.target.value })} />
+                          </label>
+                        )}
+                        {failure === "badSlot" && (
+                          <p className="active-hours-inline-error" role="alert">
+                            {t(draft.createSlots ? "activeHours.error.badTimed" : "activeHours.error.badSlot")}
+                          </p>
                         )}
                         <div className="active-hours-actions">
                           <Button type="submit" variant="primary" data-testid="active-hours-review">{t("activeHours.review")}</Button>
@@ -422,7 +534,7 @@ export function ActiveDoctorHours() {
                 </section>
               </div>
             )}
-            {failure && failure !== "badSlot" && failure !== "overlap" && (
+            {failure && failure !== "badSlot" && (
               <p className="active-hours-error" role="alert">{t(`activeHours.error.${failure}`)}</p>
             )}
           </>

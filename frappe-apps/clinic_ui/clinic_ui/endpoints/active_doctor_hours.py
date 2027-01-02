@@ -81,9 +81,25 @@ def detail(gateway, body, csrf):
 def add_slot(gateway, body, csrf):
     view, role = _gate(gateway, csrf)
     keys = ("practitioner", "schedule", "unit", "version")
-    if (not isinstance(body, dict) or set(body) != {*keys, "slot"}
+    if not isinstance(body, dict):
+        return gateway.respond_write(422, _VALIDATION)
+    has_slot = "slot" in body
+    has_slots = "slots" in body
+    if has_slot == has_slots:
+        return gateway.respond_write(422, _VALIDATION)
+    expected = {*keys, "slot" if has_slot else "slots"}
+    if (set(body) != expected
             or any(not is_wire_safe_text(body[key], 140) for key in keys)):
         return gateway.respond_write(422, _VALIDATION)
+    if has_slot:
+        if not isinstance(body["slot"], dict):
+            return gateway.respond_write(422, _VALIDATION)
+        slots = [body["slot"]]
+    else:
+        if (not isinstance(body["slots"], list) or not body["slots"]
+                or any(not isinstance(slot, dict) for slot in body["slots"])):
+            return gateway.respond_write(422, _VALIDATION)
+        slots = body["slots"]
 
     def recheck():
         current, current_role = _gate(gateway, csrf)
@@ -93,7 +109,7 @@ def add_slot(gateway, body, csrf):
     try:
         return active_doctor_hours.add_slot(
             gateway, _company(gateway), *(body[key] for key in keys),
-            body["slot"], recheck=recheck,
+            slots, recheck=recheck, legacy=has_slot,
         )
     except Exception as exc:
         gateway.rollback()

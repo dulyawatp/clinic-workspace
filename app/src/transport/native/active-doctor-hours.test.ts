@@ -30,6 +30,27 @@ const newSlot: ActiveSlot = {
   duration: 30,
   maximum_appointments: 4,
 };
+const timedSlots: readonly ActiveSlot[] = [
+  { day: "Wednesday", from_time: "10:00", to_time: "10:15", duration: 0, maximum_appointments: 0 },
+  { day: "Thursday", from_time: "11:00", to_time: "11:30", duration: 0, maximum_appointments: 0 },
+  { day: "Thursday", from_time: "11:30", to_time: "12:00", duration: 0, maximum_appointments: 0 },
+];
+const [firstTimed, secondTimed, thirdTimed] = timedSlots as [
+  ActiveSlot,
+  ActiveSlot,
+  ActiveSlot,
+];
+const queueSlots: readonly ActiveSlot[] = [
+  { day: "Tuesday", from_time: "09:00", to_time: "10:00", duration: 20, maximum_appointments: 3 },
+  { day: "Wednesday", from_time: "14:00", to_time: "15:00", duration: 30, maximum_appointments: 2 },
+];
+const zeroMaximumSlot: ActiveSlot = {
+  day: "Monday",
+  from_time: "09:00",
+  to_time: "10:00",
+  duration: 15,
+  maximum_appointments: 0,
+};
 const hours: ActiveHours = {
   practitioner: "HP-2",
   name: "Dr. Ari",
@@ -51,8 +72,35 @@ const addPayload = {
   version: hours.schedules[0]!.version,
   slot: newSlot,
 };
+const timedPayload = {
+  practitioner: hours.practitioner,
+  schedule: hours.schedules[0]!.schedule,
+  unit: hours.schedules[0]!.unit,
+  version: hours.schedules[0]!.version,
+  slots: [...timedSlots],
+};
+const queuePayload = {
+  practitioner: hours.practitioner,
+  schedule: hours.schedules[0]!.schedule,
+  unit: hours.schedules[0]!.unit,
+  version: hours.schedules[0]!.version,
+  slots: [...queueSlots],
+};
 const priorSlots: readonly ActiveSlot[] = [existingSlot];
 const otherSlot: ActiveSlot = { ...existingSlot, day: "Monday" };
+const timedPriorSlots: readonly ActiveSlot[] = [existingSlot, otherSlot];
+const timedReceipt: ActiveHours = {
+  ...hours,
+  schedules: [{ ...hours.schedules[0]!, version: "v2", slots: [existingSlot, otherSlot, ...timedSlots] }],
+};
+const queueReceipt: ActiveHours = {
+  ...hours,
+  schedules: [{ ...hours.schedules[0]!, version: "v2", slots: [existingSlot, otherSlot, ...queueSlots] }],
+};
+const readTimedHours: ActiveHours = {
+  ...hours,
+  schedules: [{ ...hours.schedules[0]!, slots: [existingSlot, zeroMaximumSlot, firstTimed] }],
+};
 const manyPriorSlots: ActiveSlot[] = Array.from({ length: 56 }, (_, i) => {
   const hour = String(Math.floor(i / 4)).padStart(2, "0");
   const minute = (i % 4) * 15;
@@ -170,6 +218,13 @@ it("reads active hours with 57 valid slots in order", async () => {
     .toEqual({ kind: "ready", value: manySlotReceipt });
 });
 
+it("reads timed rows and existing positive-duration zero-maximum rows", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: readTimedHours }));
+
+  expect(await readActiveHours("HP-2", new AbortController().signal))
+    .toEqual({ kind: "ready", value: readTimedHours });
+});
+
 it.each(["", " HP-2", "HP-2 ", "x".repeat(141), "HP\n2"])(
   "does not read active hours for invalid practitioner %j",
   async (practitioner) => {
@@ -185,6 +240,8 @@ it.each([
   { reason: "seconds in time", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, from_time: "17:00:00" }] }] } },
   { reason: "string duration", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, duration: "30" }] }] } },
   { reason: "negative maximum", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, maximum_appointments: -1 }] }] } },
+  { reason: "negative duration", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, duration: -1 }] }] } },
+  { reason: "zero duration with capacity", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, duration: 0, maximum_appointments: 1 }] }] } },
   { reason: "extra field", value: { ...hours, schedules: [{ ...hours.schedules[0]!, slots: [{ ...existingSlot, label: "Friday" }] }] } },
 ])("treats a malformed detail receipt as unavailable: $reason", async ({ value }) => {
   vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: value }));
@@ -199,6 +256,48 @@ it("adds one slot with exact payload and verifies the updated active hours recei
   expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}add_slot`, expect.objectContaining({
     method: "POST",
     body: JSON.stringify(addPayload),
+    signal,
+    headers: expect.objectContaining({
+      "Content-Type": "application/json",
+      "X-Clinic-Workspace": "ADM",
+      "X-Clinic-Session-Epoch": "active-epoch",
+      "X-Frappe-CSRF-Token": "active-csrf",
+    }),
+  }));
+});
+
+it("adds timed slots in order with exact payload and verifies the updated active hours receipt", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: timedReceipt }));
+  const signal = new AbortController().signal;
+
+  expect(await addActiveSlot(timedPayload, signal, timedPriorSlots)).toEqual({
+    kind: "ready",
+    value: timedReceipt,
+  });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}add_slot`, expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify(timedPayload),
+    signal,
+    headers: expect.objectContaining({
+      "Content-Type": "application/json",
+      "X-Clinic-Workspace": "ADM",
+      "X-Clinic-Session-Epoch": "active-epoch",
+      "X-Frappe-CSRF-Token": "active-csrf",
+    }),
+  }));
+});
+
+it("adds queue slots across multiple days with exact payload and verifies the updated active hours receipt", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message: queueReceipt }));
+  const signal = new AbortController().signal;
+
+  expect(await addActiveSlot(queuePayload, signal, timedPriorSlots)).toEqual({
+    kind: "ready",
+    value: queueReceipt,
+  });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${rpc}add_slot`, expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify(queuePayload),
     signal,
     headers: expect.objectContaining({
       "Content-Type": "application/json",
@@ -230,9 +329,30 @@ it.each([
   { ...addPayload, slot: { ...newSlot, maximum_appointments: 0 } },
   { ...addPayload, slot: { ...newSlot, maximum_appointments: -1 } },
   { ...addPayload, slot: { ...newSlot, maximum_appointments: "4" } },
+  { ...addPayload, slot: firstTimed },
+  { ...timedPayload, slot: newSlot },
+  {
+    practitioner: hours.practitioner,
+    schedule: hours.schedules[0]!.schedule,
+    unit: hours.schedules[0]!.unit,
+    version: hours.schedules[0]!.version,
+  },
+  { ...timedPayload, slots: [] },
+  { ...timedPayload, slots: [newSlot, firstTimed] },
+  { ...timedPayload, slots: [firstTimed, newSlot] },
+  { ...timedPayload, slots: [{ ...firstTimed, duration: 15 }] },
+  { ...timedPayload, slots: [{ ...firstTimed, maximum_appointments: 1 }] },
+  { ...timedPayload, slots: [{ ...firstTimed, from_time: "10:15" }] },
+  { ...timedPayload, slots: [{ ...firstTimed, label: "Wednesday" }] },
+  { ...timedPayload, slots: "Wednesday" },
+  { ...timedPayload, extra: true },
 ])("does not POST invalid add slot payload %j", async (payload) => {
   const fetch = vi.spyOn(globalThis, "fetch");
-  expect(await addActiveSlot(payload as typeof addPayload, new AbortController().signal, priorSlots)).toEqual({ kind: "invalid" });
+  expect(await addActiveSlot(
+    payload as Parameters<typeof addActiveSlot>[0],
+    new AbortController().signal,
+    priorSlots,
+  )).toEqual({ kind: "invalid" });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -263,6 +383,32 @@ it.each([
   const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
 
   expect(await addActiveSlot(addPayload, new AbortController().signal, [otherSlot, existingSlot]))
+    .toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { reason: "missing appended row", slots: [existingSlot, otherSlot, firstTimed, secondTimed] },
+  { reason: "extra appended row", slots: [existingSlot, otherSlot, firstTimed, secondTimed, thirdTimed, { ...thirdTimed, day: "Friday" as const, from_time: "18:00", to_time: "18:15" }] },
+  { reason: "reordered appended rows", slots: [existingSlot, otherSlot, secondTimed, firstTimed, thirdTimed] },
+  { reason: "wrong appended suffix", slots: [existingSlot, otherSlot, firstTimed, secondTimed, { ...thirdTimed, to_time: "12:15" }] },
+  { reason: "missing prior row", slots: [otherSlot, firstTimed, secondTimed, thirdTimed] },
+  { reason: "changed prior row", slots: [{ ...existingSlot, maximum_appointments: 1 }, otherSlot, firstTimed, secondTimed, thirdTimed] },
+  { reason: "reordered prior rows", slots: [otherSlot, existingSlot, firstTimed, secondTimed, thirdTimed] },
+])("treats a non-exact timed receipt as uncertain without retry: $reason", async ({ slots }) => {
+  const message = { ...timedReceipt, schedules: [{ ...timedReceipt.schedules[0]!, slots }] };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ message }));
+
+  expect(await addActiveSlot(timedPayload, new AbortController().signal, timedPriorSlots))
+    .toEqual({ kind: "uncertain" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("treats a timed receipt carrying both slot and slots as uncertain without retry", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValue(Response.json({ message: { ...timedReceipt, slot: newSlot } }));
+
+  expect(await addActiveSlot(timedPayload, new AbortController().signal, timedPriorSlots))
     .toEqual({ kind: "uncertain" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });

@@ -96,16 +96,30 @@ def _minute_text(value):
     return f"{hours:02d}:{minutes:02d}"
 
 
-def _duration(value):
+def _duration(value, *, allow_absent=False):
+    if value is None:
+        if allow_absent:
+            return 0.0
+        raise ValueError("Invalid duration")
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
         or not math.isfinite(value)
-        or value <= 0
+        or value < 0
         or Decimal(str(value)).as_tuple().exponent < -9
     ):
         raise ValueError("Invalid duration")
     return float(value)
+
+
+def _maximum(value, *, allow_absent=False):
+    if value is None:
+        if allow_absent:
+            return 0
+        raise ValueError("Invalid maximum appointments")
+    if isinstance(value, bool) or type(value) is not int or value < 0:
+        raise ValueError("Invalid maximum appointments")
+    return value
 
 
 def _minutes(text):
@@ -122,13 +136,15 @@ def _slot_view(row):
     from_time = _minute_text(_value(row, "from_time"))
     to_time = _minute_text(_value(row, "to_time"))
     start, end = _minutes(from_time), _minutes(to_time)
-    duration = _duration(_value(row, "duration"))
-    maximum = _value(row, "maximum_appointments")
-    if isinstance(maximum, bool) or type(maximum) is not int or maximum < 0:
-        raise ValueError("Invalid maximum appointments")
+    duration = _duration(
+        _value(row, "duration"), allow_absent=True
+    )
+    maximum = _maximum(
+        _value(row, "maximum_appointments"), allow_absent=True
+    )
     if start >= end:
         raise ValueError("Invalid slot interval")
-    if maximum > 0 and maximum * duration > end - start:
+    if maximum > 0 and (duration <= 0 or maximum * duration > end - start):
         raise ValueError("Invalid slot capacity")
     return {
         "day": day,
@@ -139,20 +155,68 @@ def _slot_view(row):
     }
 
 
-def _new_slot(slot):
-    if not isinstance(slot, dict):
-        raise InvalidSlot("Invalid slot")
-    try:
-        doctor_hours.validate_slots([slot])
+def _new_slots(slots, *, legacy=False):
+    if not isinstance(slots, list) or not slots:
+        raise InvalidSlot("Invalid slots")
+    normalized = []
+    modes = set()
+    intervals = []
+    for slot in slots:
+        if not isinstance(slot, dict) or set(slot) != set(doctor_hours._FIELDS):
+            raise InvalidSlot("Invalid slot fields")
+        try:
+            day = slot["day"]
+            if not isinstance(day, str) or day not in _DAYS:
+                raise ValueError("Invalid weekday")
+            from_time = slot["from_time"]
+            to_time = slot["to_time"]
+            start = _minutes(from_time)
+            end = _minutes(to_time)
+            if start >= end:
+                raise ValueError("Invalid slot interval")
+            duration = _duration(slot["duration"])
+            maximum = _maximum(slot["maximum_appointments"])
+            if duration == 0 and maximum == 0:
+                mode = "timed"
+            elif duration > 0 and maximum > 0 and maximum * duration <= end - start:
+                mode = "queue"
+            else:
+                raise ValueError("Invalid slot interval or capacity")
+        except (ValueError, OverflowError, TypeError) as exc:
+            raise InvalidSlot("Invalid slot") from exc
+        if legacy and mode != "queue":
+            raise InvalidSlot("Legacy slot must be a queue slot")
+        modes.add(mode)
+        normalized.append({
+            "day": day,
+            "from_time": from_time,
+            "to_time": to_time,
+            "duration": duration,
+            "maximum_appointments": maximum,
+        })
+        intervals.append((_DAYS.index(day), start, end))
+    if len(modes) != 1:
+        raise InvalidSlot("Slots must use one mode")
+    intervals.sort()
+    previous_day = previous_end = None
+    for day_index, start, end in intervals:
+        if day_index == previous_day:
+            if start < previous_end:
+                raise InvalidSlot("Overlapping slots")
+            previous_end = end
+        else:
+            previous_day, previous_end = day_index, end
+    return normalized
+
+
+def _native_slot(slot):
+    if slot["duration"] == 0 and slot["maximum_appointments"] == 0:
         return {
             "day": slot["day"],
             "from_time": slot["from_time"],
             "to_time": slot["to_time"],
-            "duration": float(slot["duration"]),
-            "maximum_appointments": slot["maximum_appointments"],
         }
-    except (ValueError, OverflowError, TypeError) as exc:
-        raise InvalidSlot("Invalid slot") from exc
+    return dict(slot)
 
 
 def _slots_from_schedule(schedule):
@@ -445,7 +509,6 @@ def _inspect(gateway, company, practitioner_name, *, write=False):
             and entry["unique"]
             and entry["unit_eligible"]
             and bool(entry["slots"])
-            and all(slot["maximum_appointments"] > 0 for slot in entry["slots"])
         )
         entries.append(entry)
     version = _revision(company, practitioner, raw_attachments, entries)
@@ -565,22 +628,46 @@ def detail(gateway, company, practitioner_name):
     return _detail_result(snapshot)
 
 
-def _overlaps(a, b):
-    if a["day"] != b["day"]:
-        return False
-    a_start, a_end = _minutes(a["from_time"]), _minutes(a["to_time"])
-    b_start, b_end = _minutes(b["from_time"]), _minutes(b["to_time"])
-    return a_start < b_end and b_start < a_end
+def _slot_intervals(slots):
+    return [
+        (
+            _DAYS.index(slot["day"]),
+            _minutes(slot["from_time"]),
+            _minutes(slot["to_time"]),
+        )
+        for slot in slots
+    ]
 
 
-def _check_overlap(frappe, snapshot, new_slot):
+def _check_conflicts(frappe, snapshot, additions):
+    existing = []
     for entry in snapshot["entries"]:
         if not entry["schedule_readable"] or not entry["slots_valid"]:
             if not entry["schedule_readable"]:
                 raise frappe.PermissionError("Not permitted")
             raise InvalidSlot("Invalid existing schedule")
-        for existing in entry["slots"]:
-            if _overlaps(new_slot, existing):
+        existing.extend(entry["slots"])
+    existing_by_day = {}
+    for day_index, start, end in _slot_intervals(existing):
+        existing_by_day.setdefault(day_index, []).append((start, end))
+    additions_by_day = {}
+    for day_index, start, end in _slot_intervals(additions):
+        additions_by_day.setdefault(day_index, []).append((start, end))
+    for day_index, new_intervals in additions_by_day.items():
+        old_intervals = existing_by_day.get(day_index)
+        if not old_intervals:
+            continue
+        old_intervals.sort()
+        new_intervals.sort()
+        pointer = 0
+        for start, end in new_intervals:
+            while (
+                pointer < len(old_intervals)
+                and old_intervals[pointer][1] <= start
+            ):
+                pointer += 1
+            if (pointer < len(old_intervals)
+                    and old_intervals[pointer][0] < end):
                 raise InvalidSlot("Overlapping slot")
 
 
@@ -604,22 +691,25 @@ def _target(frappe, snapshot, schedule_name, unit_name):
 
 def add_slot(
     gateway, company, practitioner_name, schedule_name, unit_name, version,
-    slot, *, recheck,
+    slots, *, recheck, legacy=False,
 ):
+    if isinstance(slots, dict):
+        slots = [slots]
+        legacy = True
     frappe = gateway.frappe
-    normalized = _new_slot(slot)
+    normalized = _new_slots(slots, legacy=legacy)
     initial = _inspect(gateway, company, practitioner_name, write=True)
     if initial["revision"] != version:
         raise StaleRevision()
     _target(frappe, initial, schedule_name, unit_name)
-    _check_overlap(frappe, initial, normalized)
+    _check_conflicts(frappe, initial, normalized)
 
     recheck()
     fresh = _inspect(gateway, company, practitioner_name, write=True)
     if fresh["revision"] != initial["revision"]:
         raise StaleRevision()
     fresh_target = _target(frappe, fresh, schedule_name, unit_name)
-    _check_overlap(frappe, fresh, normalized)
+    _check_conflicts(frappe, fresh, normalized)
 
     schedule = _read_doc(frappe, frappe.session.user, SCHEDULE, schedule_name, "write")
     if (
@@ -634,7 +724,8 @@ def add_slot(
         or _slots_from_schedule(schedule) != fresh_target["slots"]
     ):
         raise StaleRevision()
-    schedule.append("time_slots", dict(normalized))
+    for slot in normalized:
+        schedule.append("time_slots", _native_slot(slot))
     try:
         schedule.save()
     except frappe.TimestampMismatchError as exc:
@@ -642,10 +733,13 @@ def add_slot(
     try:
         readback = _inspect(gateway, company, practitioner_name)
         readback_target = _target(frappe, readback, schedule_name, unit_name)
+        prior_names = fresh_target["row_names"]
+        readback_names = readback_target["row_names"]
         if (
             readback["attachments"] != fresh["attachments"]
-            or readback_target["slots"] != [*fresh_target["slots"], normalized]
-            or readback_target["row_names"][:-1] != fresh_target["row_names"]
+            or readback_target["slots"] != [*fresh_target["slots"], *normalized]
+            or len(readback_names) != len(prior_names) + len(normalized)
+            or readback_names[:len(prior_names)] != prior_names
             or readback_target["schedule_label"] != fresh_target["schedule_label"]
             or readback_target["allow_video"] != fresh_target["allow_video"]
             or [entry for entry in fresh["entries"] if entry is not fresh_target]

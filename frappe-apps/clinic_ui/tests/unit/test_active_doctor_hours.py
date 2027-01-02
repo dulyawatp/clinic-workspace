@@ -442,6 +442,12 @@ def slot_row(name, day, from_time, to_time, duration=30, maximum=2):
     )
 
 
+def timed_row(name, day, from_time, to_time, **values):
+    return SimpleNamespace(
+        name=name, day=day, from_time=from_time, to_time=to_time, **values
+    )
+
+
 class Harness:
     def __init__(self, *, role="ADM"):
         self.gateway = FakeGateway(role=role)
@@ -767,27 +773,440 @@ def test_add_slot_rejects_overlap_with_final_row_beyond_56_without_save(harness)
     assert harness.detail() == before
 
 
-def test_add_slot_does_not_convert_timed_zero_maximum_schedule(harness):
+def test_detail_includes_native_timed_rows_and_historical_positive_duration(harness):
     h = harness
-    h.friday_schedule()
     h.add_unit()
     h.add_schedule("timed", [
-        slot_row("timed-slot", "Monday", "09:00:00", "12:00:00", 30, 0)
+        timed_row("native-timed", "Monday", "09:00:00", "10:00:00"),
+        timed_row(
+            "none-timed", "Tuesday", "09:00:00", "10:00:00",
+            duration=None, maximum_appointments=None,
+        ),
+        timed_row(
+            "zero-timed", "Thursday", "09:00:00", "10:00:00",
+            duration=0.0, maximum_appointments=0,
+        ),
+        slot_row("history-timed", "Wednesday", "09:00:00", "10:00:00", 45, 0),
     ])
-    h.add_practitioner("doc-1", "Dr Same Name", attachments=[
-        ("timed", "unit-1"), ("sched-1", "unit-1"),
-    ])
+    h.add_practitioner("doc-1", "Dr Same Name", attachments=[("timed", "unit-1")])
+
     schedules = h.detail()["schedules"]
-    assert [item["schedule"] for item in schedules] == ["sched-1"]
-    assert h.add_slot({
+
+    assert [item["schedule"] for item in schedules] == ["timed"]
+    assert schedules[0]["slots"] == [
+        {"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 0, "maximum_appointments": 0},
+        {"day": "Tuesday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 0, "maximum_appointments": 0},
+        {"day": "Thursday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 0, "maximum_appointments": 0},
+        {"day": "Wednesday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 45, "maximum_appointments": 0},
+    ]
+
+
+def test_add_slot_appends_timed_rows_to_zero_maximum_schedule_preserving_existing(harness):
+    h = harness
+    h.add_unit()
+    native = timed_row("native-timed", "Monday", "09:00:00", "10:00:00")
+    historical = slot_row("history-timed", "Tuesday", "09:00:00", "10:00:00", 45, 0)
+    schedule = h.add_schedule("timed", [native, historical])
+    h.add_practitioner("doc-1", "Dr Same Name", attachments=[("timed", "unit-1")])
+    before = h.detail()
+    version = before["schedules"][0]["version"]
+
+    result = h.add_slot({
         "practitioner": "doc-1", "schedule": "timed", "unit": "unit-1",
-        "version": schedules[0]["version"],
-        "slot": {
+        "version": version,
+        "slots": [{
             "day": "Wednesday", "from_time": "09:00", "to_time": "10:00",
-            "duration": 30, "maximum_appointments": 2,
+            "duration": 0, "maximum_appointments": 0,
+        }],
+    })
+
+    assert "code" not in result, result
+    assert h.frappe.save_calls == [("Practitioner Schedule", "timed")]
+    assert [row.name for row in schedule.time_slots] == [
+        "native-timed", "history-timed", "timed-slot-3",
+    ]
+    assert getattr(native, "duration", None) is None
+    assert getattr(native, "maximum_appointments", None) is None
+    assert historical.duration == 45 and historical.maximum_appointments == 0
+    added = schedule.time_slots[-1]
+    assert getattr(added, "duration", None) is None
+    assert getattr(added, "maximum_appointments", None) is None
+    assert result["schedules"][0]["slots"] == [
+        *before["schedules"][0]["slots"],
+        {"day": "Wednesday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 0, "maximum_appointments": 0},
+    ]
+    assert result == h.detail()
+
+
+def test_add_slot_legacy_slot_is_queue_only_and_rejects_timed(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+        "slot": {
+            "day": "Monday", "from_time": "09:00", "to_time": "10:00",
+            "duration": 0, "maximum_appointments": 0,
         },
     }) == {"code": "VALIDATION"}
     assert h.frappe.save_calls == []
+
+
+def test_add_slot_appends_multi_day_timed_batch_in_input_order(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    before = h.detail()
+    version = before["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    prior = schedule.time_slots[0]
+    slots = [
+        {"day": "Tuesday", "from_time": "09:00", "to_time": "09:30",
+         "duration": 0, "maximum_appointments": 0},
+        {"day": "Monday", "from_time": "09:00", "to_time": "09:15",
+         "duration": 0, "maximum_appointments": 0},
+        {"day": "Monday", "from_time": "09:15", "to_time": "09:30",
+         "duration": 0, "maximum_appointments": 0},
+    ]
+
+    result = h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version, "slots": slots,
+    })
+
+    assert "code" not in result, result
+    assert h.frappe.save_calls == [("Practitioner Schedule", "sched-1")]
+    assert [row.name for row in schedule.time_slots] == [
+        "sched-1-slot-1", "sched-1-slot-2", "sched-1-slot-3", "sched-1-slot-4",
+    ]
+    assert schedule.time_slots[0] is prior
+    assert prior.duration == 30 and prior.maximum_appointments == 2
+    for row, expected in zip(schedule.time_slots[1:], slots, strict=True):
+        assert row.day == expected["day"]
+        assert _text(row.from_time) == expected["from_time"]
+        assert _text(row.to_time) == expected["to_time"]
+        assert getattr(row, "duration", None) is None
+        assert getattr(row, "maximum_appointments", None) is None
+    assert result["schedules"][0]["slots"] == [
+        *before["schedules"][0]["slots"], *slots,
+    ]
+    assert result["schedules"][0]["version"] != version
+    assert result == h.detail()
+
+
+def test_add_slot_appends_multi_day_queue_batch_in_input_order(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    before = h.detail()
+    version = before["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    slots = [
+        {"day": "Wednesday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 30, "maximum_appointments": 2},
+        {"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+         "duration": 15, "maximum_appointments": 4},
+        {"day": "Tuesday", "from_time": "09:00", "to_time": "09:30",
+         "duration": 30, "maximum_appointments": 1},
+    ]
+
+    result = h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version, "slots": slots,
+    })
+
+    assert "code" not in result, result
+    assert h.frappe.save_calls == [("Practitioner Schedule", "sched-1")]
+    for row, expected in zip(schedule.time_slots[1:], slots, strict=True):
+        assert (row.day, _text(row.from_time), _text(row.to_time),
+                row.duration, row.maximum_appointments) == (
+            expected["day"], expected["from_time"], expected["to_time"],
+            expected["duration"], expected["maximum_appointments"],
+        )
+    assert result["schedules"][0]["slots"] == [
+        *before["schedules"][0]["slots"], *slots,
+    ]
+    assert result == h.detail()
+
+
+def test_add_slot_accepts_mixed_existing_schedule_but_rejects_mixed_batch(harness):
+    h = harness
+    h.add_unit()
+    schedule = h.add_schedule("mixed", [
+        timed_row("timed-existing", "Monday", "09:00:00", "09:30:00"),
+        slot_row("queue-existing", "Tuesday", "09:00:00", "10:00:00", 30, 2),
+    ])
+    h.add_practitioner("doc-1", "Dr Same Name", attachments=[("mixed", "unit-1")])
+    before = h.detail()
+    assert [slot["maximum_appointments"] for slot in before["schedules"][0]["slots"]] == [0, 2]
+    version = before["schedules"][0]["version"]
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": "mixed", "unit": "unit-1",
+        "version": version,
+        "slots": [
+            {"day": "Wednesday", "from_time": "09:00", "to_time": "09:30",
+             "duration": 0, "maximum_appointments": 0},
+            {"day": "Thursday", "from_time": "09:00", "to_time": "10:00",
+             "duration": 30, "maximum_appointments": 2},
+        ],
+    }) == {"code": "VALIDATION"}
+    assert h.frappe.save_calls == []
+
+    result = h.add_slot({
+        "practitioner": "doc-1", "schedule": "mixed", "unit": "unit-1",
+        "version": version,
+        "slots": [
+            {"day": "Wednesday", "from_time": "09:00", "to_time": "09:30",
+             "duration": 0, "maximum_appointments": 0},
+        ],
+    })
+    assert "code" not in result, result
+    assert len(schedule.time_slots) == 3
+    assert result == h.detail()
+
+
+def _timed_slot(day="Monday", from_time="09:00", to_time="09:30"):
+    return {"day": day, "from_time": from_time, "to_time": to_time,
+            "duration": 0, "maximum_appointments": 0}
+
+
+def _queue_slot(day="Monday", from_time="09:00", to_time="10:00",
+                duration=30, maximum=2):
+    return {"day": day, "from_time": from_time, "to_time": to_time,
+            "duration": duration, "maximum_appointments": maximum}
+
+
+def test_add_slot_requires_exactly_one_of_slot_or_nonempty_slots(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    base = {
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+    }
+    queue = _queue_slot()
+    bodies = [
+        base,
+        {**base, "slot": queue, "slots": [queue]},
+        {**base, "slots": []},
+        {**base, "slots": {}},
+        {**base, "slots": "not-a-list"},
+        {**base, "slot": queue, "extra": 1},
+        {**base, "slots": [queue], "extra": 1},
+    ]
+    before = len(h.frappe.calls)
+    for body in bodies:
+        assert h.add_slot(body) == {"code": "VALIDATION"}
+        assert h.frappe.local.response["http_status_code"] == 422
+    assert h.frappe.save_calls == []
+    assert not any(
+        call[0] in ("get_doc", "get_list") for call in h.frappe.calls[before:]
+    )
+
+
+@pytest.mark.parametrize("slots", [
+    ["not-an-object"],
+    [{"day": "Monday", "from_time": "09:00", "to_time": "10:00"}],
+    [{"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+      "duration": 0, "maximum_appointments": 0, "extra": 1}],
+    [{**_timed_slot(), "day": "Funday"}],
+    [{**_timed_slot(), "from_time": "09:00:30"}],
+    [{**_timed_slot(), "from_time": "24:00"}],
+    [{"day": "Monday", "from_time": "10:00", "to_time": "09:00",
+      "duration": 0, "maximum_appointments": 0}],
+    [{**_timed_slot(), "duration": True}],
+    [{**_timed_slot(), "duration": None}],
+    [{**_timed_slot(), "duration": -1}],
+    [{**_timed_slot(), "duration": float("nan")}],
+    [{**_timed_slot(), "maximum_appointments": True}],
+    [{**_timed_slot(), "maximum_appointments": -1}],
+    [{"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+      "duration": 0, "maximum_appointments": 2}],
+    [{"day": "Monday", "from_time": "09:00", "to_time": "10:00",
+      "duration": 30, "maximum_appointments": 0}],
+    [_queue_slot(maximum=3)],
+    [_queue_slot(), {"day": "Tuesday", "from_time": "09:00", "to_time": "10:00"}],
+    [_timed_slot(), _queue_slot(day="Tuesday")],
+])
+def test_add_slot_rejects_malformed_or_mixed_batch_before_save(harness, slots):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    original = list(schedule.time_slots)
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version, "slots": slots,
+    }) == {"code": "VALIDATION"}
+    assert h.frappe.local.response["http_status_code"] == 422
+    assert h.frappe.save_calls == []
+    assert schedule.time_slots == original
+
+
+@pytest.mark.parametrize("slots", [
+    [_timed_slot(), _timed_slot()],
+    [_timed_slot(), _timed_slot(from_time="09:15", to_time="09:45")],
+    [_timed_slot(from_time="09:15", to_time="09:45"), _timed_slot()],
+    [_timed_slot(), _timed_slot(from_time="09:10", to_time="09:20")],
+    [_queue_slot(), _queue_slot()],
+    [_queue_slot(), _queue_slot(from_time="09:30", to_time="10:30")],
+])
+def test_add_slot_rejects_duplicate_or_overlapping_batch_without_save(harness, slots):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    original = list(schedule.time_slots)
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version, "slots": slots,
+    }) == {"code": "VALIDATION"}
+    assert h.frappe.save_calls == []
+    assert schedule.time_slots == original
+
+
+def test_add_slot_rejects_batch_prior_conflicts_without_partial_append(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    original = list(schedule.time_slots)
+    before = h.detail()
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+        "slots": [
+            _timed_slot("Monday", "09:00", "09:30"),
+            _timed_slot("Friday", "17:30", "18:30"),
+        ],
+    }) == {"code": "VALIDATION"}
+    assert h.frappe.save_calls == []
+    assert schedule.time_slots == original
+    assert h.detail() == before
+
+
+def test_add_slot_rejects_batch_conflict_with_other_attachment_and_existing_timed(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    h.add_unit("unit-2")
+    h.add_schedule("sched-2", [
+        timed_row("timed-existing", "Tuesday", "09:00:00", "10:00:00")
+    ])
+    practitioner = h.frappe.documents[("Healthcare Practitioner", "doc-1")]
+    practitioner.practitioner_schedules.append(SimpleNamespace(
+        name="doc-1-att-2", idx=2, parent="doc-1",
+        parenttype="Healthcare Practitioner", parentfield="practitioner_schedules",
+        schedule="sched-2", service_unit="unit-2",
+    ))
+    version = h.detail()["schedules"][0]["version"]
+
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+        "slots": [_timed_slot("Tuesday", "09:30", "10:30")],
+    }) == {"code": "VALIDATION"}
+    assert h.frappe.save_calls == []
+
+
+def test_add_slot_batch_stale_version_scope_and_recheck_rejected_as_unit(harness):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    batch = [_timed_slot("Monday", "09:00", "09:30"), _timed_slot("Monday", "09:30", "10:00")]
+    h.add_unit("unit-2")
+    h.add_schedule("sched-2", [
+        slot_row("s2-slot", "Sunday", "09:00:00", "10:00:00", 30, 2)
+    ])
+    practitioner = h.frappe.documents[("Healthcare Practitioner", "doc-1")]
+    practitioner.practitioner_schedules.append(SimpleNamespace(
+        name="doc-1-att-2", idx=2, parent="doc-1",
+        parenttype="Healthcare Practitioner", parentfield="practitioner_schedules",
+        schedule="sched-2", service_unit="unit-2",
+    ))
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version, "slots": batch,
+    }) == {"code": "STALE_VERSION"}
+    assert h.frappe.save_calls == []
+    assert h.gateway.rollbacks >= 1
+    updated_version = h.detail()["schedules"][0]["version"]
+    assert h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-2",
+        "version": updated_version, "slots": batch,
+    }) == {"code": "VALIDATION"}
+    original_gate = endpoint._gate
+    calls = {"count": 0}
+
+    def second_gate(gateway, csrf):
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+            schedule.modified = "external"
+            schedule.time_slots[0].duration = 25
+        return original_gate(gateway, csrf)
+
+    endpoint._gate = second_gate
+    try:
+        assert h.add_slot({
+            "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+            "version": updated_version, "slots": batch,
+        }) == {"code": "STALE_VERSION"}
+    finally:
+        endpoint._gate = original_gate
+    assert h.frappe.save_calls == []
+
+
+def _corrupt_batch_readback(h, change):
+    schedule = h.frappe.documents[("Practitioner Schedule", "sched-1")]
+    if change == "missing":
+        schedule.time_slots.pop()
+    elif change == "extra":
+        schedule.append("time_slots", _queue_slot("Sunday", "09:00", "09:30", 15, 1))
+    elif change == "reordered":
+        schedule.time_slots[-2:] = list(reversed(schedule.time_slots[-2:]))
+    elif change == "altered":
+        schedule.time_slots[-1].day = "Sunday"
+    elif change == "timed_values":
+        schedule.time_slots[-1].duration = 15
+        schedule.time_slots[-1].maximum_appointments = 1
+    elif change == "prior_identity":
+        schedule.time_slots[0].name = "replacement"
+    elif change == "prior_value":
+        schedule.time_slots[0].duration = 10
+
+
+@pytest.mark.parametrize("change", (
+    "missing", "extra", "reordered", "altered", "timed_values",
+    "prior_identity", "prior_value",
+))
+def test_add_slot_batch_readback_mismatch_rolls_back_without_retry(harness, change):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    h.frappe.on_save = lambda schedule: _corrupt_batch_readback(h, change)
+
+    result = h.add_slot({
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+        "slots": [
+            _timed_slot("Monday", "09:00", "09:30"),
+            _timed_slot("Monday", "09:30", "10:00"),
+        ],
+    })
+
+    assert result == {"code": "WRITE_UNCERTAIN"}
+    assert h.frappe.local.response["http_status_code"] == 409
+    assert len(h.frappe.save_calls) == 1
+    assert h.gateway.rollbacks == 1
 
 
 def test_unreadable_practitioner_cannot_hide_shared_reference(harness):
@@ -1066,6 +1485,38 @@ def test_endpoint_rejects_invalid_bodies_without_native_reads(harness):
     }) == {"code": "VALIDATION"}
     assert not any(call[0] in ("get_list", "get_doc") for call in h.frappe.calls[before:])
     assert h.frappe.patient_reads == []
+
+
+@pytest.mark.parametrize("denial", ("role", "csrf"))
+def test_add_slot_batch_denied_role_or_csrf_does_not_append_or_save(harness, denial):
+    h = harness
+    schedule_name = h.friday_schedule()
+    version = h.detail()["schedules"][0]["version"]
+    schedule = h.frappe.documents[("Practitioner Schedule", schedule_name)]
+    original = list(schedule.time_slots)
+    body = {
+        "practitioner": "doc-1", "schedule": schedule_name, "unit": "unit-1",
+        "version": version,
+        "slots": [
+            _timed_slot("Monday", "09:00", "09:30"),
+            _timed_slot("Tuesday", "09:00", "09:30"),
+        ],
+    }
+    if denial == "role":
+        h.gateway.role = "REC"
+        csrf = "csrf"
+    else:
+        csrf = "wrong"
+    before = len(h.frappe.calls)
+
+    with pytest.raises(Denied):
+        h.add_slot(body, csrf=csrf)
+
+    assert h.frappe.save_calls == []
+    assert schedule.time_slots == original
+    assert not any(
+        call[0] in ("get_doc", "get_list") for call in h.frappe.calls[before:]
+    )
 
 
 def test_session_active_schedule_action_requires_selected_adm_or_mgr_native_rights(harness):

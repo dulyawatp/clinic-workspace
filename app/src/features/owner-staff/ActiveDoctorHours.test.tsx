@@ -68,11 +68,50 @@ function openAndSearch(search: string) {
 }
 
 function fillSlot(slot = newSlot) {
-  fireEvent.change(get("active-hours-day"), { target: { value: slot.day } });
-  fireEvent.change(get("active-hours-from"), { target: { value: slot.from_time } });
-  fireEvent.change(get("active-hours-to"), { target: { value: slot.to_time } });
-  fireEvent.change(get("active-hours-duration"), { target: { value: String(slot.duration) } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Create Slots" }));
+  fillWindow([slot.day], slot.from_time, slot.to_time, slot.duration);
   fireEvent.change(get("active-hours-maximum"), { target: { value: String(slot.maximum_appointments) } });
+}
+
+function fillWindow(days: string[], from: string, to: string, duration: number) {
+  for (const day of days) fireEvent.click(screen.getByRole("checkbox", { name: day }));
+  fireEvent.change(get("active-hours-from"), { target: { value: from } });
+  fireEvent.change(get("active-hours-to"), { target: { value: to } });
+  fireEvent.change(get("active-hours-duration"), { target: { value: String(duration) } });
+}
+
+async function openSchedule(detail = hours("HP-2", "Dr. Ari")) {
+  server.use(
+    http.post(searchApi, () => HttpResponse.json({
+      message: { page: 1, items: [{ id: "HP-2", name: "Dr. Ari" }], hasNext: false },
+    })),
+    http.post(detailApi, () => HttpResponse.json({ message: detail })),
+  );
+  renderHours();
+  openAndSearch("Ari");
+  fireEvent.click(await find("active-hours-doctor"));
+  fireEvent.change(await find("active-hours-schedule"), { target: { value: "Existing schedule" } });
+}
+
+const starts = ["09:00", "09:15", "09:30", "09:45"] as const;
+const ends = ["09:15", "09:30", "09:45", "10:00"] as const;
+const quarterHours = ["Monday", "Wednesday"].flatMap((day) =>
+  starts.map((from_time, index) => ({
+    day, from_time, to_time: ends[index]!, duration: 0, maximum_appointments: 0,
+  })),
+);
+
+const additionContext = { practitioner: "HP-2", schedule: "Existing schedule", unit: "Appointment room", version: "v1" };
+
+function captureBatch(saved: typeof newSlot[]) {
+  const bodies: unknown[] = [];
+  server.use(http.post(addApi, async ({ request }) => {
+    bodies.push(await request.json());
+    return HttpResponse.json({
+      message: { ...updated, schedules: [{ ...updated.schedules[0]!, slots: [existingSlot, ...saved] }] },
+    });
+  }));
+  return bodies;
 }
 
 beforeEach(() => {
@@ -153,7 +192,7 @@ it("keeps same-name doctors explicit, reviews a weekly slot, saves once after do
   expect(screen.getByText("Appointment room")).toBeVisible();
   const current = screen.getByText(/Friday.*17:00.*18:00.*30 min.*max 2/i);
   expect(current).toBeVisible();
-  expect(screen.getByText(/repeats every week/i)).toBeVisible();
+  expect(screen.getByText(/repeat every week/i)).toBeVisible();
 
   fillSlot();
   const review = get("active-hours-review");
@@ -183,6 +222,103 @@ it("keeps same-name doctors explicit, reviews a weekly slot, saves once after do
   expect(screen.getByText(/Friday.*17:00.*18:00/i)).toBeVisible();
   expect(addBodies).toHaveLength(1);
   expect(query("active-hours-confirm")).not.toBeInTheDocument();
+});
+
+it("previews and sends eight complete timed rows for two weekdays in one request", async () => {
+  const rows = quarterHours;
+  const bodies = captureBatch(rows);
+  await openSchedule();
+  expect(screen.getByRole("checkbox", { name: "Create Slots" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Monday" })).not.toBeChecked();
+  expect(get("active-hours-from")).toHaveValue("09:00");
+  expect(get("active-hours-to")).toHaveValue("12:00");
+  expect(get("active-hours-duration")).toHaveValue(15);
+  expect(query("active-hours-maximum")).not.toBeInTheDocument();
+  fillWindow(["Wednesday", "Monday"], "09:00", "10:05", 15);
+  fireEvent.click(get("active-hours-review"));
+
+  expect(bodies).toEqual([]);
+  expect(screen.getAllByText(/(?:Monday|Wednesday).*15 min window/i)).toHaveLength(8);
+  expect(screen.queryByText(/10:00–10:05/)).not.toBeInTheDocument();
+  expect(screen.getByText(/does not set the visit length/i)).toBeVisible();
+  const confirm = get("active-hours-confirm");
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  expect(await find("active-hours-saved")).toBeVisible();
+  expect(bodies).toEqual([{ ...additionContext, slots: rows }]);
+});
+
+it("shows the actual window span for a historical timed row with a positive duration", async () => {
+  const detail = hours("HP-2", "Dr. Ari");
+  detail.schedules[0]!.slots.push({
+    day: "Monday", from_time: "09:00", to_time: "10:00", duration: 15, maximum_appointments: 0,
+  });
+  await openSchedule(detail);
+  expect(screen.getByText(/Monday.*09:00–10:00.*60 min window/i)).toBeVisible();
+  expect(screen.queryByText(/max 0/i)).not.toBeInTheDocument();
+});
+
+it("lists conflicts from other loaded schedules and requires acknowledgment after every review", async () => {
+  const detail = hours("HP-2", "Dr. Ari");
+  detail.schedules.push({
+    schedule: "Other schedule", unit: "Other room", version: "v1",
+    slots: [{ ...existingSlot, day: "Monday", from_time: "09:10", to_time: "09:20", duration: 5 }],
+  });
+  const rows = quarterHours.slice(2);
+  const bodies = captureBatch(rows);
+  await openSchedule(detail);
+  fillWindow(["Monday", "Wednesday"], "09:00", "10:05", 15);
+  fireEvent.click(get("active-hours-review"));
+
+  expect(screen.getByText(/2 overlapping rows won’t be added/i)).toBeVisible();
+  expect(screen.getByText(/Monday.*09:00–09:15/i)).toBeVisible();
+  expect(screen.getByText(/Monday.*09:15–09:30/i)).toBeVisible();
+  const acknowledge = () => screen.getByRole("checkbox", { name: /add only the remaining rows/i });
+  expect(get("active-hours-confirm")).toBeDisabled();
+  fireEvent.click(acknowledge());
+  expect(get("active-hours-confirm")).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Edit hours" }));
+  expect(screen.getByRole("checkbox", { name: "Monday" })).toHaveFocus();
+  fireEvent.click(get("active-hours-review"));
+  expect(acknowledge()).not.toBeChecked();
+  expect(get("active-hours-confirm")).toBeDisabled();
+  expect(bodies).toEqual([]);
+  fireEvent.click(acknowledge());
+  fireEvent.click(get("active-hours-confirm"));
+  expect(await find("active-hours-saved")).toBeVisible();
+  expect(bodies).toEqual([{ ...additionContext, slots: rows }]);
+});
+
+it("blocks confirmation when every generated row overlaps", async () => {
+  const bodies = captureBatch([]);
+  await openSchedule();
+  fillWindow(["Friday"], "17:00", "18:00", 30);
+  fireEvent.click(get("active-hours-review"));
+  expect(screen.getByRole("alert")).toHaveTextContent(/overlap/i);
+  expect(query("active-hours-confirm")).not.toBeInTheDocument();
+  expect(bodies).toEqual([]);
+});
+
+it("defaults queue capacity from the span and saves an edited max in one window per weekday", async () => {
+  const rows = ["Monday", "Wednesday"].map((day) => ({
+    day, from_time: "09:00", to_time: "10:05", duration: 12.5, maximum_appointments: 3,
+  }));
+  const bodies = captureBatch(rows);
+  await openSchedule();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Create Slots" }));
+  fillWindow(["Monday", "Wednesday"], "09:00", "10:05", 12.5);
+  expect(get("active-hours-maximum")).toHaveValue(5);
+  fireEvent.change(get("active-hours-maximum"), { target: { value: "6" } });
+  fireEvent.click(get("active-hours-review"));
+  expect(screen.getByRole("alert")).toHaveTextContent(/must fit/i);
+  expect(query("active-hours-confirm")).not.toBeInTheDocument();
+  fireEvent.change(get("active-hours-maximum"), { target: { value: "3" } });
+  fireEvent.click(get("active-hours-review"));
+  expect(screen.getAllByText(/09:00.*10:05.*12\.5 min.*max 3/i)).toHaveLength(2);
+  expect(bodies).toEqual([]);
+  fireEvent.click(get("active-hours-confirm"));
+  expect(await find("active-hours-saved")).toBeVisible();
+  expect(bodies).toEqual([{ ...additionContext, slots: rows }]);
 });
 
 it("ignores a stale search result after the query changes", async () => {

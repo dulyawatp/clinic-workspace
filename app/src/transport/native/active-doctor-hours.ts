@@ -21,10 +21,12 @@ const slotSchema = z.strictObject({
   day: z.enum(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]),
   from_time: time,
   to_time: time,
-  duration: z.number().positive(),
+  duration: z.number().nonnegative(),
   maximum_appointments: z.number().int().nonnegative(),
 }).refine(({ from_time, to_time, duration, maximum_appointments }) =>
-  from_time < to_time && duration * maximum_appointments <= minutes(to_time) - minutes(from_time));
+  from_time < to_time &&
+  (maximum_appointments === 0 || duration > 0) &&
+  duration * maximum_appointments <= minutes(to_time) - minutes(from_time));
 
 const selection = { schedule: text, unit: text, version: text };
 const hoursSchema = z.strictObject({
@@ -33,11 +35,25 @@ const hoursSchema = z.strictObject({
   schedules: z.array(z.strictObject({ ...selection, slots: z.array(slotSchema) })).max(32),
 }).refine(({ schedules }) =>
   new Set(schedules.map(({ schedule, unit }) => JSON.stringify([schedule, unit]))).size === schedules.length);
-const additionSchema = z.strictObject({
-  practitioner: text,
-  ...selection,
-  slot: slotSchema.refine(({ maximum_appointments }) => maximum_appointments > 0),
-});
+const queueSlotSchema = slotSchema.refine(({ duration, maximum_appointments }) =>
+  duration > 0 && maximum_appointments > 0);
+const timedSlotSchema = slotSchema.refine(({ duration, maximum_appointments }) =>
+  duration === 0 && maximum_appointments === 0);
+const additionSchema = z.union([
+  z.strictObject({
+    practitioner: text,
+    ...selection,
+    slot: queueSlotSchema,
+  }),
+  z.strictObject({
+    practitioner: text,
+    ...selection,
+    slots: z.union([
+      z.array(queueSlotSchema).min(1),
+      z.array(timedSlotSchema).min(1),
+    ]),
+  }),
+]);
 const errorEnvelope = z.object({
   code: z.string().optional(),
   message: z.object({ code: z.string() }).optional(),
@@ -107,8 +123,10 @@ export async function addActiveSlot(
 ): Promise<Outcome<ActiveHours>> {
   const parsed = additionSchema.safeParse(payload);
   if (!parsed.success) return { kind: "invalid" };
-  const { practitioner, schedule, unit, version, slot } = parsed.data;
-  const expectedSlots = [...priorSlots.map((row) => ({ ...row })), slot];
+  const addition = parsed.data;
+  const { practitioner, schedule, unit, version } = addition;
+  const addedSlots = "slot" in addition ? [addition.slot] : addition.slots;
+  const expectedSlots = [...priorSlots.map((row) => ({ ...row })), ...addedSlots];
   const receipt = hoursSchema.refine((value) => {
     if (value.practitioner !== practitioner) return false;
     const updated = value.schedules.find((entry) => entry.schedule === schedule && entry.unit === unit);
@@ -120,5 +138,5 @@ export async function addActiveSlot(
           row.maximum_appointments === expected.maximum_appointments;
       });
   });
-  return request("add_slot", parsed.data, receipt, signal);
+  return request("add_slot", addition, receipt, signal);
 }

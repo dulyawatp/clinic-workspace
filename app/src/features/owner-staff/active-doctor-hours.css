@@ -122,10 +122,36 @@
   margin: var(--pc-sp-2) 0 0;
 }
 
-.active-hours-add > .active-hours-slot,
 .active-hours-add > .active-hours-actions,
 .active-hours-editor {
   margin-block-start: var(--pc-sp-3);
+}
+
+.active-hours-add h4 {
+  margin: var(--pc-sp-3) 0 var(--pc-sp-1);
+  font-size: var(--pc-fs-small);
+}
+
+.active-hours-list-scroll {
+  max-block-size: 19rem;
+  overflow: auto;
+}
+
+.active-hours-omitted {
+  margin-block-start: var(--pc-sp-3);
+  padding: var(--pc-sp-3);
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-m);
+  background: var(--pc-warn-wash);
+}
+
+.active-hours-omitted h4 {
+  margin-block-start: 0;
+}
+
+.active-hours-omitted .pc-note,
+.active-hours-omitted .active-hours-check {
+  margin-block-start: var(--pc-sp-2);
 }
 
 .active-hours-editor {
@@ -138,15 +164,71 @@
   align-self: end;
 }
 
-.active-hours-editor input {
+.active-hours-editor .pc-field input {
   min-inline-size: 0;
   inline-size: 100%;
 }
 
-.active-hours-day,
+.active-hours-days,
+.active-hours-mode,
 .active-hours-inline-error,
 .active-hours-editor .active-hours-actions {
   grid-column: 1 / -1;
+}
+
+.active-hours-days {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.active-hours-days legend {
+  padding: 0;
+}
+
+.active-hours-day-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.25rem), 1fr));
+  gap: var(--pc-sp-1);
+  margin-block-start: var(--pc-sp-1);
+}
+
+.active-hours-check {
+  display: flex;
+  align-items: center;
+  gap: var(--pc-sp-2);
+  min-block-size: 2.25rem;
+  font-size: var(--pc-fs-small);
+  cursor: pointer;
+}
+
+.active-hours-check input {
+  flex: none;
+  inline-size: 1rem;
+  block-size: 1rem;
+  margin: 0;
+  accent-color: var(--pc-primary);
+}
+
+.active-hours-day-options .active-hours-check {
+  padding-inline: var(--pc-sp-2);
+  border: 1px solid var(--pc-border);
+  border-radius: var(--pc-radius-s);
+  background: var(--pc-surface);
+}
+
+.active-hours-day-options .active-hours-check:has(input:checked) {
+  border-color: var(--pc-primary);
+}
+
+.active-hours-mode {
+  padding-block: var(--pc-sp-1) var(--pc-sp-2);
+  border-block: 1px solid var(--pc-border);
+}
+
+.active-hours-mode .active-hours-check {
+  font-weight: 600;
 }
 
 .active-hours-error,
