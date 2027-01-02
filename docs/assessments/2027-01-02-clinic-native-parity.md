@@ -64,6 +64,23 @@ days: same-day bookings can count against queue capacity. Keep existing
 appointments intact. [Practitioner Availability start times](2027-01-02-native-recovery-and-access.md#known-issue-gaps-between-appointments-of-different-lengths)
 are a different feature.
 
+### Known issue: the native slot picker checks the row, not the full visit
+
+In the installed `patient_appointment.js:1046–1118`, the overlap test
+compares an existing appointment's start and calculated end with the
+schedule row's `from_time` and `to_time`. The booking action at lines
+781–783 only copies the slot duration if the form has no duration.
+An appointment type can already have supplied it at lines 502–505.
+
+For example, a 09:15–09:30 row does not overlap a 09:30 booking, but a
+30-minute visit starting at 09:15 would. A selectable start therefore
+does not guarantee a successful save. This is a picker limitation,
+not evidence that Marley permits double booking. Use a start with enough
+available time and retain native save validation. Do not generate new
+starts, silently shorten the visit or automatically retry a rejected
+booking. Whether a visit may extend beyond a schedule boundary remains
+unverified.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
