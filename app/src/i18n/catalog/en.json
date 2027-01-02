@@ -2626,6 +2626,7 @@
   "receptionAppointmentChanges.cancel": "Cancel appointment",
   "receptionAppointmentChanges.date": "Appointment date",
   "receptionAppointmentChanges.time": "Available time",
+  "receptionAppointmentChanges.proposedWindow": "Schedule window: {{window}}",
   "receptionAppointmentChanges.slotPrompt": "Choose a new date and a doctor to see available times.",
   "receptionAppointmentChanges.serviceUnit": "Service unit",
   "receptionAppointmentChanges.searchUnit": "Search service units",

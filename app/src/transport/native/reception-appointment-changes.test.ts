@@ -30,6 +30,79 @@ function keys(value: unknown): string[] {
   return Object.keys(value as Record<string, unknown>).sort();
 }
 
+const TIMING_HEADER = "X-Clinic-Visit-Timing";
+const CHANGE = { ...IDENTITY, appointment_date: "2026-11-21" } as const;
+const AVAIL = {
+  ...CHANGE,
+  practitioner: "PR-1",
+  department: null,
+} as const;
+const SLOT = {
+  appointment_time: "10:15:00",
+  end_time: "12:00:00",
+  service_unit: null,
+  service_unit_label: null,
+};
+const PRACTITIONER_PAYLOAD = {
+  ...CHANGE,
+  practitioner: "PR-1",
+  department: null,
+  appointment_time: "10:15:00",
+  service_unit: null,
+} as const;
+const DEPARTMENT_PAYLOAD = { ...CHANGE, department: "MED-1" } as const;
+const SERVICE_PAYLOAD = { ...CHANGE, service_unit: "Room A" } as const;
+function move<T extends object, A extends string>(payload: T, kind: A) {
+  return { ...payload, appointment_for: kind };
+}
+const PRACTITIONER_MOVE = move(PRACTITIONER_PAYLOAD, "Practitioner");
+const DEPARTMENT_MOVE = move(DEPARTMENT_PAYLOAD, "Department");
+const SERVICE_MOVE = move(SERVICE_PAYLOAD, "Service Unit");
+const INVALID_VISIT_TIMINGS = [
+  ["seconds in visit end", "10:15:00", "10:45:00"],
+  ["single-digit hour", "10:15:00", "9:45"],
+  ["impossible minute", "10:15:00", "10:60"],
+  ["hour 24", "10:15:00", "24:00"],
+  ["equal to start", "10:15:00", "10:15"],
+  ["before start", "10:15:00", "10:14"],
+  ["non-whole-minute start", "10:15:30", "10:45"],
+  ["empty visit end", "10:15:00", ""],
+  ["numeric visit end", "10:15:00", 1045],
+] as const;
+
+function slot(patch: Record<string, unknown> = {}) {
+  return { ...SLOT, ...patch };
+}
+
+type Observed = [action: string, timing: string | null, body: unknown];
+
+function observed(seen: Observed[], action: string, respond: () => Response) {
+  return http.post(`${URL}.${action}`, async ({ request }) => {
+    seen.push([
+      action,
+      request.headers.get(TIMING_HEADER),
+      await request.json(),
+    ]);
+    return respond();
+  });
+}
+
+async function rejectsUncertain(
+  action: string,
+  respond: () => Response,
+  call: () => Promise<unknown>,
+) {
+  let requests = 0;
+  server.use(
+    http.post(`${URL}.${action}`, () => {
+      requests++;
+      return respond();
+    }),
+  );
+  await expect(call()).rejects.toMatchObject({ kind: "uncertain" });
+  expect(requests).toBe(1);
+}
+
 beforeEach(() => {
   session.token = "change-csrf";
 });
@@ -110,6 +183,52 @@ describe("reception appointment changes transport", () => {
     expect(requests).toBe(1);
   });
 
+  it("sends the visit-timing header on availability and practitioner reschedule only", async () => {
+    const seen: Observed[] = [];
+    server.use(
+      observed(seen, "availability", () =>
+        HttpResponse.json({ message: { slots: [] } }),
+      ),
+      observed(seen, "reschedule", () =>
+        HttpResponse.json({ message: READBACK }),
+      ),
+    );
+
+    await expect(availability(AVAIL)).resolves.toEqual({ slots: [] });
+    await expect(reschedule(PRACTITIONER_MOVE)).resolves.toEqual(READBACK);
+    expect(seen).toEqual([
+      ["availability", "1", AVAIL],
+      ["reschedule", "1", PRACTITIONER_PAYLOAD],
+    ]);
+  });
+
+  it("sends no visit-timing header on other modes and cancel", async () => {
+    const seen: Observed[] = [];
+    server.use(
+      observed(seen, "options", () =>
+        HttpResponse.json({ message: { options: [] } }),
+      ),
+      observed(seen, "reschedule", () =>
+        HttpResponse.json({ message: READBACK }),
+      ),
+      observed(seen, "cancel", () =>
+        HttpResponse.json({ message: { ...READBACK, status: "Cancelled" } }),
+      ),
+    );
+
+    await options({ ...IDENTITY, field: "practitioner", txt: "" });
+    await reschedule(DEPARTMENT_MOVE);
+    await reschedule(SERVICE_MOVE);
+    await cancel(IDENTITY);
+
+    expect(seen).toEqual([
+      ["options", null, { ...IDENTITY, field: "practitioner", txt: "" }],
+      ["reschedule", null, DEPARTMENT_PAYLOAD],
+      ["reschedule", null, SERVICE_PAYLOAD],
+      ["cancel", null, IDENTITY],
+    ]);
+  });
+
   it("posts availability with a nullable department and parses exact slots", async () => {
     let body: unknown;
     server.use(
@@ -137,12 +256,7 @@ describe("reception appointment changes transport", () => {
     );
 
     await expect(
-      availability({
-        ...IDENTITY,
-        appointment_date: "2026-11-21",
-        practitioner: "PR-1",
-        department: null,
-      }),
+      availability(AVAIL),
     ).resolves.toEqual({
       slots: [
         {
@@ -159,13 +273,62 @@ describe("reception appointment changes transport", () => {
         },
       ],
     });
-    expect(body).toEqual({
-      ...IDENTITY,
-      appointment_date: "2026-11-21",
-      practitioner: "PR-1",
-      department: null,
-    });
+    expect(body).toEqual(AVAIL);
   });
+
+  it("distinguishes absent, queue and timed visit ends in availability slots", async () => {
+    const slots = [
+      slot(),
+      slot({
+        appointment_time: "10:15:30",
+        end_time: "11:00:00",
+        visit_end_time: null,
+      }),
+      slot({
+        end_time: "11:30:00",
+        service_unit: "Room A",
+        service_unit_label: "Front Room",
+        visit_end_time: "10:45",
+      }),
+      slot({
+        appointment_time: "23:30:00",
+        end_time: "23:59:00",
+        visit_end_time: "23:59",
+      }),
+    ];
+    server.use(
+      http.post(`${URL}.availability`, () =>
+        HttpResponse.json({ message: { slots } }),
+      ),
+    );
+
+    const result = await availability(AVAIL);
+    expect(result.slots).toEqual(slots);
+    expect(
+      result.slots.map((row) => Object.hasOwn(row, "visit_end_time")),
+    ).toEqual([false, true, true, true]);
+  });
+
+  it.each(INVALID_VISIT_TIMINGS)(
+    "rejects malformed availability visit timing: %s",
+    async (_label, appointmentTime, visitEnd) => {
+      await rejectsUncertain(
+        "availability",
+        () =>
+          HttpResponse.json({
+            message: {
+              slots: [
+                slot({
+                  appointment_time: appointmentTime,
+                  visit_end_time: visitEnd,
+                }),
+              ],
+            },
+          }),
+        () => availability(AVAIL),
+      );
+    },
+  );
 
   it.each([
     [
@@ -205,12 +368,7 @@ describe("reception appointment changes transport", () => {
     );
 
     await expect(
-      availability({
-        ...IDENTITY,
-        appointment_date: "2026-11-21",
-        practitioner: "PR-1",
-        department: null,
-      }),
+      availability(AVAIL),
     ).rejects.toMatchObject({ kind: "uncertain" });
   });
 
@@ -224,24 +382,9 @@ describe("reception appointment changes transport", () => {
     );
 
     await expect(
-      reschedule({
-        ...IDENTITY,
-        appointment_for: "Practitioner",
-        appointment_date: "2026-11-21",
-        practitioner: "PR-1",
-        department: null,
-        appointment_time: "10:15:00",
-        service_unit: null,
-      }),
+      reschedule(PRACTITIONER_MOVE),
     ).resolves.toEqual(READBACK);
-    expect(body).toEqual({
-      ...IDENTITY,
-      appointment_date: "2026-11-21",
-      practitioner: "PR-1",
-      department: null,
-      appointment_time: "10:15:00",
-      service_unit: null,
-    });
+    expect(body).toEqual(PRACTITIONER_PAYLOAD);
     expect(keys(body)).not.toContain("appointment_for");
   });
 
@@ -259,13 +402,9 @@ describe("reception appointment changes transport", () => {
     );
     await expect(
       reschedule({
-        ...IDENTITY,
-        appointment_for: "Practitioner",
-        appointment_date: "2026-11-21",
-        practitioner: "PR-1",
+        ...PRACTITIONER_MOVE,
         department: "MED-1",
         appointment_time: "10:15",
-        service_unit: null,
       }),
     ).resolves.toMatchObject({
       appointment_time: "10:15:00",
@@ -289,15 +428,7 @@ describe("reception appointment changes transport", () => {
       ),
     );
     await expect(
-      reschedule({
-        ...IDENTITY,
-        appointment_for: "Practitioner",
-        appointment_date: "2026-11-21",
-        practitioner: "PR-1",
-        department: "MED-1",
-        appointment_time: "10:15:00",
-        service_unit: null,
-      }),
+      reschedule({ ...PRACTITIONER_MOVE, department: "MED-1" }),
     ).rejects.toMatchObject({ kind: "uncertain" });
   });
 
@@ -336,6 +467,127 @@ describe("reception appointment changes transport", () => {
     });
   });
 
+  it("accepts timed and queue visit ends on a practitioner reschedule readback", async () => {
+    server.use(
+      http.post(`${URL}.reschedule`, () =>
+        HttpResponse.json({
+          message: { ...READBACK, visit_end_time: "10:45" },
+        }),
+      ),
+    );
+    await expect(
+      reschedule({ ...PRACTITIONER_MOVE, appointment_time: "10:15" }),
+    ).resolves.toEqual({ ...READBACK, visit_end_time: "10:45" });
+
+    server.use(
+      http.post(`${URL}.reschedule`, () =>
+        HttpResponse.json({
+          message: { ...READBACK, visit_end_time: null },
+        }),
+      ),
+    );
+    await expect(reschedule(PRACTITIONER_MOVE)).resolves.toEqual({
+      ...READBACK,
+      visit_end_time: null,
+    });
+  });
+
+  it("keeps a legacy practitioner reschedule readback without visit timing", async () => {
+    server.use(
+      http.post(`${URL}.reschedule`, () =>
+        HttpResponse.json({ message: READBACK }),
+      ),
+    );
+    const result = await reschedule(PRACTITIONER_MOVE);
+    expect(result).toEqual(READBACK);
+    expect(Object.hasOwn(result, "visit_end_time")).toBe(false);
+  });
+
+  it.each(INVALID_VISIT_TIMINGS)(
+    "rejects malformed practitioner reschedule visit timing: %s",
+    async (_label, appointmentTime, visitEnd) => {
+      await rejectsUncertain(
+        "reschedule",
+        () =>
+          HttpResponse.json({
+            message: {
+              ...READBACK,
+              appointment_time: appointmentTime,
+              visit_end_time: visitEnd,
+            },
+          }),
+        () =>
+          reschedule({
+            ...PRACTITIONER_MOVE,
+            appointment_time: appointmentTime,
+          }),
+      );
+    },
+  );
+
+  it("rejects visit timing responses with an extra key", async () => {
+    await rejectsUncertain(
+      "availability",
+      () =>
+        HttpResponse.json({
+          message: {
+            slots: [slot({ visit_end_time: "10:45", name: "P" })],
+          },
+        }),
+      () => availability(AVAIL),
+    );
+    await rejectsUncertain(
+      "reschedule",
+      () =>
+        HttpResponse.json({
+          message: { ...READBACK, visit_end_time: "10:45", patient: "PAT-1" },
+        }),
+      () => reschedule(PRACTITIONER_MOVE),
+    );
+  });
+
+  it.each([
+    ["a different date", { appointment_date: "2026-11-22" }],
+    ["an unchanged revision", { modified: IDENTITY.base_modified }],
+  ])(
+    "keeps practitioner reschedule receipt validation with visit timing for %s",
+    async (_label, change) => {
+      await rejectsUncertain(
+        "reschedule",
+        () =>
+          HttpResponse.json({
+            message: { ...READBACK, ...change, visit_end_time: "10:45" },
+          }),
+        () => reschedule(PRACTITIONER_MOVE),
+      );
+    },
+  );
+
+  it("rejects visit timing on department and service-unit reschedules and cancel", async () => {
+    const timingResponse = () =>
+      HttpResponse.json({
+        message: { ...READBACK, visit_end_time: "10:45" },
+      });
+    await rejectsUncertain("reschedule", timingResponse, () =>
+      reschedule(DEPARTMENT_MOVE),
+    );
+    await rejectsUncertain("reschedule", timingResponse, () =>
+      reschedule(SERVICE_MOVE),
+    );
+    await rejectsUncertain(
+      "cancel",
+      () =>
+        HttpResponse.json({
+          message: {
+            ...READBACK,
+            status: "Cancelled",
+            visit_end_time: null,
+          },
+        }),
+      () => cancel(IDENTITY),
+    );
+  });
+
   it("posts a department-only reschedule", async () => {
     let body: unknown;
     server.use(
@@ -346,18 +598,9 @@ describe("reception appointment changes transport", () => {
     );
 
     await expect(
-      reschedule({
-        ...IDENTITY,
-        appointment_for: "Department",
-        appointment_date: "2026-11-21",
-        department: "MED-1",
-      }),
+      reschedule(DEPARTMENT_MOVE),
     ).resolves.toEqual(READBACK);
-    expect(body).toEqual({
-      ...IDENTITY,
-      appointment_date: "2026-11-21",
-      department: "MED-1",
-    });
+    expect(body).toEqual(DEPARTMENT_PAYLOAD);
   });
 
   it("rejects a department-only reschedule readback with a different date", async () => {
@@ -369,12 +612,7 @@ describe("reception appointment changes transport", () => {
       ),
     );
     await expect(
-      reschedule({
-        ...IDENTITY,
-        appointment_for: "Department",
-        appointment_date: "2026-11-21",
-        department: "MED-1",
-      }),
+      reschedule(DEPARTMENT_MOVE),
     ).rejects.toMatchObject({ kind: "uncertain" });
   });
 
@@ -388,28 +626,16 @@ describe("reception appointment changes transport", () => {
     );
 
     await expect(
-      reschedule({
-        ...IDENTITY,
-        appointment_for: "Service Unit",
-        appointment_date: "2026-11-21",
-        service_unit: "Room A",
-      }),
+      reschedule(SERVICE_MOVE),
     ).resolves.toEqual(READBACK);
-    expect(body).toEqual({
-      ...IDENTITY,
-      appointment_date: "2026-11-21",
-      service_unit: "Room A",
-    });
+    expect(body).toEqual(SERVICE_PAYLOAD);
   });
 
   it("refuses a mixed reschedule selection without dispatching", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch");
     await expect(
       reschedule({
-        ...IDENTITY,
-        appointment_for: "Department",
-        appointment_date: "2026-11-21",
-        department: "MED-1",
+        ...DEPARTMENT_MOVE,
         service_unit: "Room A",
       } as never),
     ).rejects.toBeInstanceOf(AppointmentChangeError);
@@ -476,12 +702,7 @@ describe("reception appointment changes transport", () => {
       );
 
       await expect(
-        reschedule({
-          ...IDENTITY,
-          appointment_for: "Department",
-          appointment_date: "2026-11-21",
-          department: "MED-1",
-        }),
+        reschedule(DEPARTMENT_MOVE),
       ).rejects.toMatchObject({ kind });
       expect(requests).toBe(1);
     },
@@ -504,12 +725,7 @@ describe("reception appointment changes transport", () => {
     [
       "availability",
       () =>
-        availability({
-          ...IDENTITY,
-          appointment_date: "2026-11-21",
-          practitioner: "PR-1",
-          department: null,
-        }),
+        availability(AVAIL),
     ],
   ] as const)(
     "maps a stale 409 for %s without retrying",

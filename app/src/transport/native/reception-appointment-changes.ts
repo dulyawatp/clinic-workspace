@@ -7,6 +7,7 @@ const VERSION = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?$/;
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
 const SLOT_TIME = /^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
+const VISIT_END_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const STATUS = /^[A-Za-z][A-Za-z0-9 _-]{0,63}$/;
 
 export type AppointmentChangeErrorKind =
@@ -58,6 +59,7 @@ export interface AppointmentSlot {
   end_time: string;
   service_unit: string | null;
   service_unit_label: string | null;
+  visit_end_time?: string | null;
 }
 
 export interface AppointmentAvailabilityResult {
@@ -91,6 +93,7 @@ export interface AppointmentChangeResult {
   status: string;
   appointment_date: string;
   appointment_time: string;
+  visit_end_time?: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -182,6 +185,29 @@ function normalizeTime(value: unknown): string | null {
   return value.length === 5 ? `${value}:00` : value;
 }
 
+function minuteOfDay(value: string): number {
+  return Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+}
+
+function parseVisitEndTime(
+  value: Record<string, unknown>,
+  start: string,
+): string | null | undefined {
+  if (!Object.hasOwn(value, "visit_end_time")) return undefined;
+  const end = value.visit_end_time;
+  if (end === null) return null;
+  if (typeof end !== "string" || !VISIT_END_TIME.test(end)) invalid();
+  const startMinute =
+    start.length === 5
+      ? start
+      : start.length === 8 && start.endsWith(":00")
+        ? start.slice(0, 5)
+        : null;
+  if (startMinute === null || minuteOfDay(end) <= minuteOfDay(startMinute))
+    invalid();
+  return end;
+}
+
 function invalid(): never {
   throw new AppointmentChangeError("uncertain");
 }
@@ -223,6 +249,7 @@ async function post<T>(
   expectedId: string,
   write: boolean,
   signal?: AbortSignal,
+  visitTiming = false,
 ): Promise<T> {
   const token = nativeCsrfToken();
   if (!token) throw new AppointmentChangeError("denied");
@@ -234,6 +261,7 @@ async function post<T>(
       headers: {
         "content-type": "application/json",
         [FRAPPE_CSRF_HEADER]: token,
+        ...(visitTiming ? { "X-Clinic-Visit-Timing": "1" } : {}),
       },
       body: JSON.stringify(payload),
       signal,
@@ -299,12 +327,16 @@ function parseAvailabilityResult(
   const slots = value.slots.map((row: unknown): AppointmentSlot => {
     if (
       !isRecord(row) ||
-      !hasExactKeys(row, [
-        "appointment_time",
-        "end_time",
-        "service_unit",
-        "service_unit_label",
-      ])
+      !onlyKeys(
+        row,
+        [
+          "appointment_time",
+          "end_time",
+          "service_unit",
+          "service_unit_label",
+        ],
+        ["visit_end_time"],
+      )
     )
       invalid();
     if (
@@ -316,12 +348,15 @@ function parseAvailabilityResult(
       (row.service_unit_label !== null && !isSafeLabel(row.service_unit_label))
     )
       invalid();
-    return {
+    const visitEnd = parseVisitEndTime(row, row.appointment_time);
+    const slot: AppointmentSlot = {
       appointment_time: row.appointment_time,
       end_time: row.end_time,
       service_unit: row.service_unit,
       service_unit_label: row.service_unit_label,
     };
+    if (visitEnd !== undefined) slot.visit_end_time = visitEnd;
+    return slot;
   });
   return { slots };
 }
@@ -337,16 +372,21 @@ interface WriteReadbackExpectation {
 function parseWriteResult(
   value: unknown,
   expected: WriteReadbackExpectation,
+  visitTiming = false,
 ): AppointmentChangeResult {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, [
-      "appointment_id",
-      "modified",
-      "status",
-      "appointment_date",
-      "appointment_time",
-    ])
+    !onlyKeys(
+      value,
+      [
+        "appointment_id",
+        "modified",
+        "status",
+        "appointment_date",
+        "appointment_time",
+      ],
+      visitTiming ? ["visit_end_time"] : [],
+    )
   )
     invalid();
   const modified = normalizeVersion(value.modified);
@@ -372,13 +412,18 @@ function parseWriteResult(
       value.status !== expected.expectedStatus)
   )
     invalid();
-  return {
+  const visitEnd = visitTiming
+    ? parseVisitEndTime(value, value.appointment_time)
+    : undefined;
+  const result: AppointmentChangeResult = {
     appointment_id: value.appointment_id,
     modified: value.modified,
     status: value.status,
     appointment_date: value.appointment_date,
     appointment_time: value.appointment_time,
   };
+  if (visitEnd !== undefined) result.visit_end_time = visitEnd;
+  return result;
 }
 
 export async function options(
@@ -450,6 +495,7 @@ export async function availability(
     input.appointment_id,
     false,
     signal,
+    true,
   );
 }
 
@@ -549,17 +595,22 @@ export async function reschedule(
     "reschedule",
     payload,
     (message) =>
-      parseWriteResult(message, {
-        expectedId: input.appointment_id,
-        baseModified: input.base_modified,
-        appointmentDate: input.appointment_date,
-        ...(selectedTime !== undefined
-          ? { appointmentTime: selectedTime }
-          : {}),
-      }),
+      parseWriteResult(
+        message,
+        {
+          expectedId: input.appointment_id,
+          baseModified: input.base_modified,
+          appointmentDate: input.appointment_date,
+          ...(selectedTime !== undefined
+            ? { appointmentTime: selectedTime }
+            : {}),
+        },
+        inferred === "Practitioner",
+      ),
     input.appointment_id,
     true,
     signal,
+    inferred === "Practitioner",
   );
 }
 

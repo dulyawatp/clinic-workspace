@@ -27,6 +27,7 @@ type Target = Parameters<typeof cancel>[0];
 type Field = Parameters<typeof options>[0]["field"];
 type Slot = Awaited<ReturnType<typeof availability>>["slots"][number];
 type LinkOption = Awaited<ReturnType<typeof options>>["options"][number];
+type Receipt = Awaited<ReturnType<typeof cancel>>;
 type Intent = ChangeIntent;
 type Failure = AppointmentChangeError["kind"];
 type Notice = {
@@ -35,6 +36,7 @@ type Notice = {
   status: string;
   appointment_date: string;
   appointment_time: string;
+  verifiedTiming?: { revision: string; end: string };
 };
 const key = (name: string) => `receptionAppointmentChanges.${name}`;
 const time = (value: string) => value.slice(0, 5);
@@ -67,7 +69,7 @@ function observed(appointment: Appointment, intent: Intent) {
 
 function receiptState(
   appointment: Appointment | undefined,
-  receipt: Awaited<ReturnType<typeof cancel>>,
+  receipt: Receipt,
   baseModified: string,
 ) {
   if (appointment?.appointment_id !== receipt.appointment_id) return;
@@ -79,6 +81,27 @@ function receiptState(
   // Normalized timestamps are ordered site-local wall times with a fixed
   // date/time prefix and optional fractional seconds.
   if (revision > expected && revision > base) return "superseded";
+}
+
+function settledNotice(
+  receipt: Receipt,
+  intent: Intent,
+  kind: "saved" | "superseded",
+): Notice {
+  const revision = normalizeVersion(receipt.modified);
+  return {
+    ...receipt,
+    kind,
+    action: intent.action,
+    verifiedTiming:
+      kind === "saved" &&
+      intent.action === "move" &&
+      "practitioner" in intent.input &&
+      revision &&
+      typeof receipt.visit_end_time === "string"
+        ? { revision, end: receipt.visit_end_time }
+        : undefined,
+  };
 }
 
 export function ReceptionAppointmentChanges({
@@ -155,7 +178,7 @@ export function ReceptionAppointmentChanges({
     failure === "unavailable" &&
     showMove &&
     appointment.appointment_for === "Practitioner";
-  const shownNotice =
+  const shownNotice: Notice | undefined =
     notice ??
     (attempt?.state === "confirmed"
       ? ({
@@ -206,7 +229,7 @@ export function ReceptionAppointmentChanges({
     const current = captureClinicRequestContext();
     setFailure(undefined);
     if (intent.action === "cancel") setDraft(undefined);
-    let result: Awaited<ReturnType<typeof cancel>>;
+    let result: Receipt;
     try {
       result =
         intent.action === "cancel"
@@ -243,7 +266,7 @@ export function ReceptionAppointmentChanges({
       const read = await readDetail();
       const kind = receiptState(read, result, intent.input.base_modified);
       if (current() && kind) {
-        setNotice({ ...result, kind, action: intent.action });
+        setNotice(settledNotice(result, intent, kind));
         updateReceptionWrite(marker);
       }
     } catch {
@@ -271,7 +294,7 @@ export function ReceptionAppointmentChanges({
           attempt.intent.input.base_modified,
         );
         if (kind) {
-          setNotice({ ...attempt.result, kind, action: attempt.intent.action });
+          setNotice(settledNotice(attempt.result, attempt.intent, kind));
           updateReceptionWrite(marker);
         }
       } else if (attempt?.state === "uncertain") {
@@ -306,6 +329,18 @@ export function ReceptionAppointmentChanges({
     t(`managerAppointments.status.${shownNotice.status}`, {
       defaultValue: shownNotice.status,
     });
+  const timing = shownNotice?.verifiedTiming;
+  const savedEnd =
+    fresh &&
+    timing &&
+    shownNotice &&
+    timing.revision === normalizeVersion(appointment.modified) &&
+    appointment.status !== "Cancelled" &&
+    appointment.appointment_date === shownNotice.appointment_date &&
+    withSeconds(appointment.appointment_time) ===
+      withSeconds(shownNotice.appointment_time)
+      ? timing.end
+      : undefined;
   return (
     <section
       className="reception-appointment-changes"
@@ -332,6 +367,9 @@ export function ReceptionAppointmentChanges({
               },
             )}
           </p>
+        )}
+        {savedEnd && (
+          <p>{t("appointmentWrite.savedEnd", { time: savedEnd })}</p>
         )}
         {unconfirmed && attempt?.state === "uncertain" && (
           <p>{t(key("notConfirmed"))}</p>
@@ -497,6 +535,13 @@ function MoveForm({
     JSON.stringify([slot.appointment_time, slot.service_unit]);
   const choices = slots.isSuccess && !slots.isFetching ? slots.data.slots : [];
   const slot = choices.find((choice) => slotKey(choice) === selectedSlot);
+  const timingNote = slot
+    ? slot.visit_end_time === null
+      ? t("appointmentWrite.queueWindow")
+      : slot.visit_end_time
+        ? t("appointmentWrite.estimatedEnd", { time: slot.visit_end_time })
+        : t("appointmentWrite.estimateUnavailable")
+    : undefined;
   const proposedLink = isPractitioner
     ? practitioner
     : appointment.appointment_for === "Department"
@@ -608,7 +653,9 @@ function MoveForm({
         )}
         {isPractitioner && (
           <div className="appointment-write-inline">
-            <label htmlFor={slotId}>{t(key("time"))}</label>
+            <label htmlFor={slotId}>
+              {t("appointmentWrite.scheduleWindow")}
+            </label>
             <select
               id={slotId}
               aria-describedby={slotHintId}
@@ -631,7 +678,7 @@ function MoveForm({
                   ? t("common.loading")
                   : slots.isSuccess && !choices.length
                     ? t("appointmentWrite.noSlots")
-                    : null}
+                    : timingNote}
             </div>
             {slots.isError && (
               <div role="alert">
@@ -680,9 +727,12 @@ function MoveForm({
             <dt>{t(key("proposed"))}</dt>
             <dd>
               {date}
-              {slot ? ` · ${slotLabel(slot)}` : ""}
               {proposedLink && ` · ${proposedLink.label}`}
             </dd>
+            {slot && (
+              <dd>{t(key("proposedWindow"), { window: slotLabel(slot) })}</dd>
+            )}
+            {timingNote && <dd>{timingNote}</dd>}
           </div>
         </dl>
       )}

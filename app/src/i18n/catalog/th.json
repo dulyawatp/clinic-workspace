@@ -2626,6 +2626,7 @@
   "receptionAppointmentChanges.cancel": "ยกเลิกนัดหมาย",
   "receptionAppointmentChanges.date": "วันที่นัดหมาย",
   "receptionAppointmentChanges.time": "เวลาที่ว่าง",
+  "receptionAppointmentChanges.proposedWindow": "ช่วงเวลาในตารางแพทย์: {{window}}",
   "receptionAppointmentChanges.slotPrompt": "เลือกวันที่นัดใหม่และแพทย์เพื่อดูเวลาที่ว่าง",
   "receptionAppointmentChanges.serviceUnit": "หน่วยบริการ",
   "receptionAppointmentChanges.searchUnit": "ค้นหาหน่วยบริการ",

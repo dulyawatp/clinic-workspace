@@ -92,6 +92,33 @@ JSON handler returned `9:15:00` for 09:15 and numeric check-in flags
 `0` and `1`. No database writes occurred. This checks the shape, not
 field visibility for a staff session or the result of a real insertion.
 
+### Existing appointments: duration can change during native validation
+
+The Clinic UI practitioner move omits a replacement duration when the
+appointment already has one. That alone does **not** preserve its value.
+The installed Frappe `Document._save` calls `_validate_links`, which
+calls `BaseDocument.get_invalid_links`. For draft documents that code
+applies linked fields with `fetch_if_empty=0` even when the link has not
+changed. Patient Appointment `duration` has that setting here.
+
+On three existing scheduled draft documents, changing only the in-memory
+start to 09:15 and duration to 15, then running native link validation and
+`set_appointment_datetime`, yielded 30 minutes and 09:45 in all three
+cases. The stored type default was 30. No save, database writes or
+appointment changes occurred. This demonstrates a refetch, not a live
+reschedule or a guarantee that the type stays unchanged before saving.
+Use the native saved revision for the result. A clinic-specific duration
+override would need a separate policy decision and is not implemented.
+
+The offline reschedule check ran the browser transport against the Python
+endpoint test harness with a synthetic checked-in appointment. In the
+timed case, a 10:00–10:15 window produced a 10:30 estimate and a 10:30
+end from the simulated saved document. A queue returned no promised
+end. Stripping the optional timing header retained the old response
+shape. Each case issued one availability request and one reschedule
+request, with one simulated save. This checks interoperability, not
+header forwarding on the private route or persistence on a site.
+
 ### Cumulative release preflight
 
 The existing site's folder metadata matched `Home` and `Home/Lab Reports`
@@ -102,6 +129,17 @@ ran. The site had at most two positive Bin rows per item/company and
 three Company permission rows per user. This does not exercise high
 cardinality, prove fresh installation or qualify deployment. The
 previous backup verification is not a fresh backup for another cutover.
+
+The prior cutover mounted only `clinic_ui` on the backend, worker and
+scheduler, and its generated assets on web. The installed `clinic_photos`
+package matched all 89 non-test files of the selective tree `4335c5f4`
+with no extras excluding bytecode. Compared to `607d1c6`, two files differ:
+`visit/actor.py` and `visit/reception_read.py`. Both replace role SQL with
+native `get_values`. Installed query compilation (`run=False`) retained
+ordering, had no row limit and included `FOR UPDATE` only when requested.
+This does not test lock behavior. A cumulative release must account for
+the separate photo package and verify it on all serving processes; a
+Clinic UI asset or package replacement alone is not that release.
 
 ## Local verification — not a site acceptance run
 
@@ -124,3 +162,48 @@ The Python tests also rejected an unauthorized role and an invalid
 CSRF token before appending or saving a batch. Actual staff permissions,
 persisted timed rows, unchanged appointment records and mixed-duration
 booking still need private UAT.
+
+## Private acceptance checklist — open, not executed
+
+Use only new synthetic appointments through Clinic UI on the approved
+site after a fresh verified backup. Keep the previous appointment-change
+and interrupted-registration cases untouched.
+
+| Check | Compare with native records |
+| --- | --- |
+| Admin adds two non-overlapping mornings | Existing schedule child identities, practitioners, appointments and linked events unchanged. Verify each complete timed row, then one capacity window on a different day. |
+| New booking and Checkout | For each authorized type (15/30/45/60 minutes), compare start, estimate and receipt with the persisted appointment date, start, duration, end and check-in flag. |
+| Practitioner move | Verify the same appointment and Event, revision change, retained patient and correct provider/unit. For a checked-in patient, compare queue position and status. |
+| Back-to-back, later occupied interval, break and closing | Record what the picker offers separately from the outcome of one submission. Inspect native documents before taking any further action. Do not assume a hard closing-time constraint. |
+| Legacy tab, restricted field and denied actor | Old response shape without opt-in; no inaccessible timing disclosed. Distinguish hidden controls from an actual permission rejection. |
+
+The current site has only one Appointment Type. The installed native
+form offers Practitioner, Department and Service Unit, optional duration,
+color, price list, service items and codification. In Marley 16.6.1
+`AppointmentType.validate` can create Item Prices from service items
+and a price list. The fixture tab in `AdminClinicalPage.tsx` is not proof
+of a native creation path. Do not change the existing type repeatedly
+to simulate different durations or introduce pricing defaults to make
+the matrix pass.
+
+### ADM-03: missing Appointment Type management
+
+This is a Clinic UI implementation gap, not an upstream limitation.
+`Clinic_Functional_Requirements_v3.md:284,484` includes type and duration
+management. The native branch of `AdminClinicalPage.tsx:82–93` does not
+mount the fixture tab. Neither the dedicated clinical-master methods
+nor the generic master contract includes an Appointment Type writer.
+The supplemental role described in `deploy/clinic-site-template/README.md`
+under “Clinic Admin: permanent clinical master permissions” does not
+grant Appointment Type. A particular user can still have native access
+through another role; the supplemental role must not be broadened to
+make an acceptance test pass.
+
+Use the enrolled ADM workspace and existing native document and field
+permissions for any future type editor. Keep the pricing decision open:
+should this editor be allowed to trigger native Item Price creation, and
+under which already authorized pricing roles? Until resolved, do not
+provision extra privileges, write master data through an unrelated
+endpoint or use Desk to prepare test records. Single-type testing can
+still exercise a 30-minute visit against a 15-minute grid; it cannot
+certify selection among multiple types.

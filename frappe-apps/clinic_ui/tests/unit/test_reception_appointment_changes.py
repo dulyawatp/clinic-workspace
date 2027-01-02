@@ -300,6 +300,7 @@ class NativeEnv:
             position_in_queue=7,
             appointment_for="Practitioner",
             appointment_type="APPT-TYPE-1",
+            docstatus=0,
             creation=datetime(2026, 11, 24, 9),
             practitioner="PR-1",
             practitioner_name="Dr One",
@@ -380,6 +381,36 @@ class NativeEnv:
 
     def call(self, name, body, csrf=CSRF):
         return getattr(endpoint, name)(self.gateway, body, csrf)
+
+    def practitioner_availability(self, **changes):
+        body = self.target(
+            appointment_date="2026-11-26", practitioner="PR-1", department="MED-1"
+        )
+        body.update(changes)
+        return body
+
+    def opt_in_visit_timing(self, value="1"):
+        self.frame.get_request_header = Mock(return_value=value)
+        return self.frame.get_request_header
+
+    def set_duration_refetch(
+        self,
+        fetch_from="appointment_type.default_duration",
+        fetch_if_empty=0,
+    ):
+        field = self.frame.metas["Patient Appointment"].fields["duration"]
+        field.fetch_from = fetch_from
+        field.fetch_if_empty = fetch_if_empty
+
+    def stub_slot_duration(self, duration):
+        original = self.availability
+
+        def native(appointment_date, practitioner, doc):
+            result = original(appointment_date, practitioner, doc)
+            result["slot_details"][0]["avail_slot"][0]["duration"] = duration
+            return result
+
+        self.availability = native
 
     def status(self):
         return self.gateway.write_responses[-1][0]
@@ -920,6 +951,410 @@ class ReceptionAppointmentChangesTests(unittest.TestCase):
                                                           department="MED-1", practitioner="PR-1")),
                          {"code": "VALIDATION"})
         self.assertEqual(env.appointment.save_calls, 0)
+
+    def test_visit_timing_legacy_headers_keep_exact_shapes(self):
+        old_slot = {
+            "appointment_time": "10:00:00",
+            "end_time": "10:30:00",
+            "service_unit": "Room A",
+            "service_unit_label": "Front Room",
+        }
+        old_receipt = {
+            "appointment_id": "APT-1",
+            "modified": NEXT,
+            "status": "Checked In",
+            "appointment_date": "2026-11-26",
+            "appointment_time": "10:00:00",
+        }
+        cases = (
+            ("missing_getter", lambda env: None),
+            ("none", lambda env: env.opt_in_visit_timing(None)),
+            ("zero", lambda env: env.opt_in_visit_timing("0")),
+            ("other", lambda env: env.opt_in_visit_timing("true")),
+            (
+                "raises",
+                lambda env: setattr(
+                    env.frame,
+                    "get_request_header",
+                    Mock(side_effect=RuntimeError("request unavailable")),
+                ),
+            ),
+        )
+        for label, configure in cases:
+            env = NativeEnv()
+            configure(env)
+            env.set_duration_refetch()
+            env.gateway.native_appointment_type_duration = Mock(return_value=30)
+            with self.subTest(header=label):
+                self.assertEqual(
+                    env.call("availability", env.practitioner_availability()),
+                    {"slots": [old_slot]},
+                )
+                self.assertEqual(env.call("reschedule", env.practitioner_reschedule()), old_receipt)
+                self.assertEqual(env.status(), 200)
+                env.gateway.native_appointment_type_duration.assert_not_called()
+
+    def test_opt_in_availability_uses_retained_duration_or_slot_fallback(self):
+        env = NativeEnv()
+        header = env.opt_in_visit_timing()
+        env.appointment.duration = 30
+        env.stub_slot_duration(15.0)
+        native_duration = Mock(return_value=30)
+        env.gateway.native_appointment_type_duration = native_duration
+        result = env.call("availability", env.practitioner_availability())
+        self.assertEqual(
+            result,
+            {
+                "slots": [
+                    {
+                        "appointment_time": "10:00:00",
+                        "end_time": "10:30:00",
+                        "service_unit": "Room A",
+                        "service_unit_label": "Front Room",
+                        "visit_end_time": "10:30",
+                    }
+                ]
+            },
+        )
+        header.assert_called_once_with("X-Clinic-Visit-Timing")
+        native_duration.assert_not_called()
+        self.assertEqual(env.appointment.duration, 30)
+        self.assertEqual(env.save_calls, 0)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.appointment.duration = 0
+        env.stub_slot_duration(0)
+        result = env.call("availability", env.practitioner_availability())
+        self.assertEqual(result["slots"][0]["visit_end_time"], "10:30")
+        self.assertEqual(env.save_calls, 0)
+
+        for label, configure in (
+            ("other_fetch_from", lambda env: env.set_duration_refetch(fetch_from="patient.name")),
+            ("fetch_if_empty", lambda env: env.set_duration_refetch(fetch_if_empty=1)),
+            (
+                "submitted",
+                lambda env: (
+                    env.set_duration_refetch(),
+                    setattr(env.appointment, "docstatus", 1),
+                ),
+            ),
+        ):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.appointment.duration = 30
+            env.stub_slot_duration(15.0)
+            configure(env)
+            native_duration = Mock(return_value=30)
+            env.gateway.native_appointment_type_duration = native_duration
+            with self.subTest(metadata=label):
+                result = env.call("availability", env.practitioner_availability())
+                self.assertEqual(result["slots"][0]["visit_end_time"], "10:30")
+                native_duration.assert_not_called()
+
+    def test_opt_in_availability_queue_slot_reports_null_from_server_mode(self):
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.set_duration_refetch()
+        env.appointment.docstatus = 0
+        env.appointment.duration = 15
+        env.stub_slot_duration(15.0)
+        original = env.availability
+
+        def queued(appointment_date, practitioner, doc):
+            result = original(appointment_date, practitioner, doc)
+            result["slot_details"][0]["avail_slot"][0]["maximum_appointments"] = 2
+            return result
+
+        env.availability = queued
+        env.appointment.appointment_based_on_check_in = 0
+        native_duration = Mock(return_value=30)
+        env.gateway.native_appointment_type_duration = native_duration
+        result = env.call("availability", env.practitioner_availability())
+        self.assertEqual(len(result["slots"]), 1)
+        self.assertIn("visit_end_time", result["slots"][0])
+        self.assertIsNone(result["slots"][0]["visit_end_time"])
+        native_duration.assert_not_called()
+        self.assertEqual(env.save_calls, 0)
+
+    def test_opt_in_draft_refetch_empty_availability_skips_type_lookup(self):
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.set_duration_refetch()
+        env.appointment.docstatus = 0
+        env.appointment.duration = 15
+        env.gateway.native_appointment_type_duration = Mock(return_value=30)
+        env.availability = lambda appointment_date, practitioner, doc: {"slot_details": []}
+        result = env.call("availability", env.practitioner_availability())
+        self.assertEqual(result, {"slots": []})
+        env.gateway.native_appointment_type_duration.assert_not_called()
+        self.assertEqual(env.save_calls, 0)
+
+    def test_opt_in_draft_refetch_availability_uses_type_duration_and_omits_when_denied(self):
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.set_duration_refetch()
+        env.appointment.docstatus = 0
+        env.appointment.duration = 15
+        env.stub_slot_duration(15.0)
+        duration = Mock(return_value=30)
+        env.gateway.native_appointment_type_duration = duration
+        result = env.call("availability", env.practitioner_availability())
+        self.assertEqual(result["slots"][0]["visit_end_time"], "10:30")
+        duration.assert_called_once_with("APPT-TYPE-1")
+        self.assertEqual(env.appointment.duration, 15)
+        self.assertEqual(env.save_calls, 0)
+
+        for label, side_effect in (
+            ("denied", None),
+            ("raises", RuntimeError("type read denied")),
+            ("invalid", None),
+        ):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.set_duration_refetch()
+            env.appointment.docstatus = 0
+            env.appointment.duration = 15
+            env.stub_slot_duration(15.0)
+            if label == "denied":
+                duration = Mock(return_value=None)
+            elif label == "raises":
+                duration = Mock(side_effect=side_effect)
+            else:
+                duration = Mock(return_value="30")
+            env.gateway.native_appointment_type_duration = duration
+            with self.subTest(type_duration=label):
+                result = env.call("availability", env.practitioner_availability())
+                self.assertEqual(len(result["slots"]), 1)
+                self.assertEqual(result["slots"][0]["appointment_time"], "10:00:00")
+                self.assertNotIn("visit_end_time", result["slots"][0])
+                duration.assert_called_once_with("APPT-TYPE-1")
+                self.assertEqual(env.save_calls, 0)
+
+    def test_opt_in_availability_omits_timing_when_fields_unreadable(self):
+        for masked in ("duration", "appointment_based_on_check_in"):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.set_duration_refetch()
+            env.appointment.docstatus = 0
+            env.appointment.duration = 15
+            env.stub_slot_duration(15.0)
+            env.frame.metas["Patient Appointment"].masks = [masked]
+            duration = Mock(return_value=30)
+            env.gateway.native_appointment_type_duration = duration
+            with self.subTest(field=masked):
+                result = env.call("availability", env.practitioner_availability())
+                self.assertEqual(len(result["slots"]), 1)
+                self.assertNotIn("visit_end_time", result["slots"][0])
+                duration.assert_not_called()
+                self.assertEqual(env.save_calls, 0)
+
+    def test_opt_in_practitioner_reschedule_reports_verified_saved_timing(self):
+        env = NativeEnv()
+        header = env.opt_in_visit_timing()
+        env.set_duration_refetch()
+        env.appointment.duration = 30
+        env.stub_slot_duration(15.0)
+        native_duration = Mock(return_value=30)
+        env.gateway.native_appointment_type_duration = native_duration
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertEqual(
+            result,
+            {
+                "appointment_id": "APT-1",
+                "modified": NEXT,
+                "status": "Checked In",
+                "appointment_date": "2026-11-26",
+                "appointment_time": "10:00:00",
+                "visit_end_time": "10:30",
+            },
+        )
+        header.assert_called_once_with("X-Clinic-Visit-Timing")
+        native_duration.assert_not_called()
+        self.assertEqual(env.save_calls, 1)
+        self.assertEqual(env.appointment.duration, 30)
+        self.assertEqual(env.gateway.rollback_calls, 0)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.appointment.duration = 30
+        env.stub_slot_duration(15.0)
+        env.on_save = lambda doc: setattr(doc, "duration", 45)
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertEqual(result["visit_end_time"], "10:45")
+        self.assertEqual(env.save_calls, 1)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.appointment.duration = 0
+        env.stub_slot_duration(0)
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertEqual(result["visit_end_time"], "10:30")
+        self.assertEqual(env.appointment.duration, 30)
+        self.assertEqual(env.save_calls, 1)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.stub_slot_duration(15.0)
+        original = env.availability
+
+        def queued(appointment_date, practitioner, doc):
+            result = original(appointment_date, practitioner, doc)
+            result["slot_details"][0]["avail_slot"][0]["maximum_appointments"] = 2
+            return result
+
+        env.availability = queued
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertIn("visit_end_time", result)
+        self.assertIsNone(result["visit_end_time"])
+        self.assertEqual(env.appointment.appointment_based_on_check_in, 1)
+        self.assertEqual(env.save_calls, 1)
+
+    def test_opt_in_timing_omits_non_whole_invalid_or_cross_midnight_values(self):
+        for label, from_time, to_time in (
+            ("non_whole_start", timedelta(hours=10, seconds=30),
+             timedelta(hours=10, minutes=30, seconds=30)),
+            ("cross_midnight", timedelta(hours=23, minutes=45),
+             timedelta(hours=23, minutes=59)),
+        ):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.appointment.duration = 15 if label == "non_whole_start" else 20
+            original = env.make_availability
+
+            def shaped(appointment_date, practitioner, doc):
+                result = original(appointment_date, practitioner, doc)
+                result["slot_details"][0]["avail_slot"][0].update(
+                    from_time=from_time, to_time=to_time, duration=15.0
+                )
+                return result
+
+            env.availability = shaped
+            with self.subTest(case=label):
+                result = env.call("availability", env.practitioner_availability())
+                self.assertEqual(len(result["slots"]), 1)
+                self.assertNotIn("visit_end_time", result["slots"][0])
+
+        for malformed in (15.5, 10**400, 1e308, float("inf"), float("nan")):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.appointment.duration = malformed
+            with self.subTest(malformed_duration=malformed):
+                result = env.call("availability", env.practitioner_availability())
+                self.assertEqual(len(result["slots"]), 1)
+                self.assertNotIn("visit_end_time", result["slots"][0])
+
+        for value in (0, None, 10**400):
+            env = NativeEnv()
+            env.opt_in_visit_timing()
+            env.appointment.duration = 30
+            env.on_save = lambda doc, value=value: setattr(doc, "duration", value)
+            with self.subTest(saved_duration=value):
+                result = env.call("reschedule", env.practitioner_reschedule())
+                self.assertEqual(result["status"], "Checked In")
+                self.assertNotIn("visit_end_time", result)
+                self.assertEqual(env.save_calls, 1)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.appointment.duration = 30
+        env.on_save = lambda doc: setattr(doc, "appointment_based_on_check_in", None)
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertEqual(result["status"], "Checked In")
+        self.assertNotIn("visit_end_time", result)
+        self.assertEqual(env.save_calls, 1)
+
+    def test_opt_in_does_not_change_cancel_other_modes_or_validation(self):
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        self.assertEqual(
+            env.call("cancel", env.target()),
+            {
+                "appointment_id": "APT-1",
+                "modified": NEXT,
+                "status": "Cancelled",
+                "appointment_date": "2026-11-25",
+                "appointment_time": "09:30:00",
+            },
+        )
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        object.__setattr__(env.appointment, "appointment_for", "Department")
+        self.assertEqual(
+            env.call(
+                "reschedule",
+                env.target(appointment_date="2026-11-27", department="MED-2"),
+            ),
+            {
+                "appointment_id": "APT-1",
+                "modified": NEXT,
+                "status": "Checked In",
+                "appointment_date": "2026-11-27",
+                "appointment_time": "09:30:00",
+            },
+        )
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        env.gateway._settings["clinic_ui_production_reception_appointment_read"][
+            "service_units"
+        ] = ["Room A", "Room B"]
+        object.__setattr__(env.appointment, "appointment_for", "Service Unit")
+        self.assertEqual(
+            env.call(
+                "reschedule",
+                env.target(appointment_date="2026-11-27", service_unit="Room B"),
+            ),
+            {
+                "appointment_id": "APT-1",
+                "modified": NEXT,
+                "status": "Checked In",
+                "appointment_date": "2026-11-27",
+                "appointment_time": "09:30:00",
+            },
+        )
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        self.assertEqual(
+            env.call("reschedule", env.practitioner_reschedule(visit_end_time="10:30")),
+            {"code": "VALIDATION"},
+        )
+        self.assertEqual(
+            env.call("availability", env.practitioner_availability(visit_end_time="10:30")),
+            {"code": "VALIDATION"},
+        )
+        self.assertEqual(env.save_calls, 0)
+        self.assertEqual(env.availability_calls, [])
+
+    def test_opt_in_keeps_stale_and_uncertain_responses_unchanged(self):
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        stale = "2026-11-25T09:00:01.000000"
+        self.assertEqual(
+            env.call("reschedule", env.practitioner_reschedule(base_modified=stale)),
+            {"code": "STALE_VERSION"},
+        )
+        self.assertEqual(
+            env.call("availability", env.practitioner_availability(base_modified=stale)),
+            {"code": "STALE_VERSION"},
+        )
+        self.assertEqual(env.status(), 409)
+        self.assertEqual(env.save_calls, 0)
+        self.assertEqual(env.gateway.rollback_calls, 0)
+
+        env = NativeEnv()
+        env.opt_in_visit_timing()
+        locked = env.make_appointment()
+        saved = env.make_appointment()
+        saved.modified = "invalid"
+        saved.appointment_date = "2026-11-26"
+        saved.appointment_time = "10:00:00"
+        env.appointment_doc_sequence = [env.appointment, locked, saved]
+        result = env.call("reschedule", env.practitioner_reschedule())
+        self.assertEqual(result, {"code": "WRITE_UNCERTAIN"})
+        self.assertEqual(env.gateway.rollback_calls, 1)
 
     def test_cancel_dispatches_update_status_once_and_rolls_back_nested_failure(self):
         env = NativeEnv()

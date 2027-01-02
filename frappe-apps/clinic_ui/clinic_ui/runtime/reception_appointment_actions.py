@@ -212,6 +212,90 @@ def _time(seconds):
     return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
 
 
+VISIT_TIMING_HEADER = "X-Clinic-Visit-Timing"
+_UNKNOWN_VISIT_END = object()
+
+
+def _visit_timing_opt_in(gateway):
+    try:
+        get_header = getattr(gateway.frappe, "get_request_header", None)
+        if not callable(get_header):
+            return False
+        return get_header(VISIT_TIMING_HEADER) == "1"
+    except Exception:
+        return False
+
+
+def _timing_fields(gateway, actor):
+    duration = _field(gateway, actor, "duration")
+    check_in = _field(gateway, actor, "appointment_based_on_check_in")
+    if duration is None or check_in is None:
+        return None, None
+    return duration, check_in
+
+
+def _whole_positive_minutes(value):
+    if type(value) is int:
+        if value <= 0 or value >= 24 * 60:
+            return None
+        return value
+    if type(value) is not float or not isfinite(value):
+        return None
+    if value <= 0 or value >= 24 * 60 or value != int(value):
+        return None
+    return int(value)
+
+
+def _visit_end_time(start, duration, check_in):
+    if type(check_in) is bool:
+        queue = check_in
+    elif type(check_in) is int and check_in in (0, 1):
+        queue = bool(check_in)
+    else:
+        return _UNKNOWN_VISIT_END
+    if queue:
+        return None
+    if callable(duration):
+        try:
+            duration = duration()
+        except Exception:
+            return _UNKNOWN_VISIT_END
+    minutes = _whole_positive_minutes(duration)
+    if minutes is None:
+        return _UNKNOWN_VISIT_END
+    try:
+        start_seconds = _seconds(start)
+    except Exception:
+        return _UNKNOWN_VISIT_END
+    if start_seconds % 60:
+        return _UNKNOWN_VISIT_END
+    end = start_seconds + minutes * 60
+    if end >= 24 * 60 * 60:
+        return _UNKNOWN_VISIT_END
+    return f"{end // 3600:02d}:{end // 60 % 60:02d}"
+
+
+def _duration_refetches(field):
+    return (
+        getattr(field, "fetch_from", None) == "appointment_type.default_duration"
+        and not getattr(field, "fetch_if_empty", 0)
+    )
+
+
+def _appointment_type_duration(gateway, doc):
+    """Native type duration for opt-in draft availability; None means unknown."""
+    try:
+        get_duration = getattr(gateway, "native_appointment_type_duration", None)
+        if not callable(get_duration):
+            return None
+        duration = get_duration(getattr(doc, "appointment_type", None))
+    except Exception:
+        return None
+    if type(duration) is not int or duration <= 0:
+        return None
+    return duration
+
+
 def _bookable(start, end, maximum, overlap, capacity, booked, day, now):
     if not maximum and day == now.date().isoformat() and start < _seconds(now.time()):
         return False
@@ -284,7 +368,45 @@ def _slots(gateway, context, doc, day, practitioner, department):
 
 
 def availability(gateway, context, doc, day, practitioner, department):
-    return {"slots": [wire for wire, _ in _slots(gateway, context, doc, day, practitioner, department).values()]}
+    slots = _slots(gateway, context, doc, day, practitioner, department)
+    if not _visit_timing_opt_in(gateway):
+        return {"slots": [wire for wire, _ in slots.values()]}
+    duration_field, check_in_field = _timing_fields(gateway, context[0])
+    readable = duration_field is not None and check_in_field is not None
+    # Installed draft saves refetch appointment_type.default_duration when the
+    # duration field has that fetch_from and fetch_if_empty is false. Use the
+    # same estimate source once, only after field permissions; denial omits the
+    # timed estimate rather than falling back. Saved reschedule results remain
+    # authoritative and never read the appointment type.
+    refetch = (
+        readable
+        and _duration_refetches(duration_field)
+        and getattr(doc, "docstatus", 0) == 0
+    )
+    type_duration = _UNKNOWN_VISIT_END
+
+    def duration_for(server):
+        nonlocal type_duration
+        if refetch:
+            if type_duration is _UNKNOWN_VISIT_END:
+                type_duration = _appointment_type_duration(gateway, doc)
+            return type_duration
+        existing = getattr(doc, "duration", None)
+        return existing if existing else server.get("duration")
+
+    rows = []
+    for wire, server in slots.values():
+        row = dict(wire)
+        if readable:
+            end = _visit_end_time(
+                wire["appointment_time"],
+                lambda server=server: duration_for(server),
+                server.get("appointment_based_on_check_in"),
+            )
+            if end is not _UNKNOWN_VISIT_END:
+                row["visit_end_time"] = end
+        rows.append(row)
+    return {"slots": rows}
 
 
 def move_fields(gateway, context, doc, selection):
@@ -345,6 +467,20 @@ def _require_current_patient(gateway, context, doc, identity):
     gateway.deny()
 
 
+def _saved_visit_end_time(gateway, actor, saved):
+    try:
+        duration_field, check_in_field = _timing_fields(gateway, actor)
+        if duration_field is None or check_in_field is None:
+            return _UNKNOWN_VISIT_END
+        return _visit_end_time(
+            getattr(saved, "appointment_time", None),
+            getattr(saved, "duration", None),
+            getattr(saved, "appointment_based_on_check_in", None),
+        )
+    except Exception:
+        return _UNKNOWN_VISIT_END
+
+
 def write(gateway, context, doc, identity, fields=None):
     """Dispatch once. Verify the authorized postimage before HTTP commit."""
     name, patient, kind, appointment_type = doc.name, doc.patient, doc.appointment_for, doc.appointment_type
@@ -391,6 +527,10 @@ def write(gateway, context, doc, identity, fields=None):
                     raise ValueError("native reschedule not observed")
         result = {key: item[key] for key in ("appointment_id", "modified", "status", "appointment_date", "appointment_time")}
         result["appointment_time"] = _time(_seconds(result["appointment_time"]))
+        if fields is not None and kind == "Practitioner" and _visit_timing_opt_in(gateway):
+            visit_end = _saved_visit_end_time(gateway, context[0], saved)
+            if visit_end is not _UNKNOWN_VISIT_END:
+                result["visit_end_time"] = visit_end
         return result
     except Exception:
         # If rollback itself fails, let the request fail and let Frappe clean up.

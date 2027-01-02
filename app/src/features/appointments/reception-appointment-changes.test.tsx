@@ -145,7 +145,7 @@ async function chooseSlot() {
   const option = await screen.findByRole("option", {
     name: "10:00–10:30 · Room 1",
   });
-  await user.selectOptions(screen.getByLabelText("Available time"), option);
+  await user.selectOptions(screen.getByLabelText("Schedule window"), option);
   return screen.getByRole("button", { name: "Save new schedule" });
 }
 
@@ -182,6 +182,9 @@ it("reschedules Checked In once, announces saved status, and refreshes detail", 
   );
   mount();
   const save = await chooseSlot();
+  expect(
+    screen.getAllByText("No estimated visit end is available."),
+  ).toHaveLength(2);
   fireEvent.click(save);
   fireEvent.click(save);
   expect(
@@ -200,6 +203,37 @@ it("reschedules Checked In once, announces saved status, and refreshes detail", 
     ],
   ]);
   await waitFor(() => expect(detailReads).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
+});
+
+it("shows queue window notes instead of an estimated or saved end", async () => {
+  server.use(
+    http.post(`${base}availability`, () =>
+      reply({ slots: [{ ...slot, visit_end_time: null }] }),
+    ),
+    http.post(`${base}reschedule`, () => {
+      record = {
+        ...record,
+        appointment_date: "2026-12-30",
+        appointment_time: slot.appointment_time,
+        modified: "2026-12-29 09:00:00.000002",
+      };
+      return reply({ ...result(), visit_end_time: null });
+    }),
+  );
+  const user = userEvent.setup();
+  mount();
+  const save = await chooseSlot();
+  expect(
+    screen.getAllByText(/check-in queue window, not a guaranteed start time/),
+  ).toHaveLength(2);
+  expect(screen.queryByText(/estimated visit end/i)).not.toBeInTheDocument();
+  await user.click(save);
+  expect(
+    await screen.findByRole("button", { name: "Reschedule" }),
+  ).toBeEnabled();
+  expect(screen.getByText(/Appointment rescheduled/)).toBeInTheDocument();
+  expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
 });
 
 it.each(["read-only", "closed", "DOC"] as const)(
@@ -316,7 +350,7 @@ it("refreshes a changed slot without carrying previous selection", async () => {
     await screen.findByText(/selected time is no longer available/i),
   ).toBeInTheDocument();
   expect(screen.getByLabelText("Appointment date")).toHaveValue("2026-12-30");
-  expect(screen.getByLabelText("Available time")).toHaveValue("");
+  expect(screen.getByLabelText("Schedule window")).toHaveValue("");
   expect(
     screen.getByRole("button", { name: "Save new schedule" }),
   ).toBeDisabled();
@@ -406,7 +440,7 @@ it.each([
     });
     await screen.findByRole("option", { name: "New destination" });
     await user.selectOptions(screen.getByLabelText(label), selected);
-    expect(screen.queryByLabelText("Available time")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Schedule window")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Doctor")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save new schedule" }));
     expect(
@@ -675,10 +709,13 @@ it("reads fresh detail after successful check-in, keeps intake mounted, and reta
   expect(photos).toBeInTheDocument();
 });
 
-it("cancels a pre-write detail fetch and holds confirmed changes until the persisted revision is read", async () => {
+it("shows the estimated end in selection and review, then shows the receipt end only for the verified revision", async () => {
   const post = pending();
   const preWriteRead = pending();
   server.use(
+    http.post(`${base}availability`, () =>
+      reply({ slots: [{ ...slot, visit_end_time: "10:45" }] }),
+    ),
     http.get(`${rpc}appointments.view`, async () => {
       detailReads();
       const snapshot = record;
@@ -692,13 +729,22 @@ it("cancels a pre-write detail fetch and holds confirmed changes until the persi
         appointment_date: "2026-12-30",
         appointment_time: "10:00:00",
         modified: "2026-12-29 09:00:00.000007",
+        visit_end_time: "10:50",
       });
     }),
   );
   const user = userEvent.setup();
   mount();
   try {
-    await user.click(await chooseSlot());
+    const save = await chooseSlot();
+    expect(
+      screen.getByText("Schedule window: 10:00–10:30 · Room 1"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Schedule window")).toHaveAccessibleDescription(
+      "Estimated visit end: 10:45",
+    );
+    expect(screen.getAllByText("Estimated visit end: 10:45")).toHaveLength(2);
+    await user.click(save);
     await user.click(
       screen.getByRole("button", { name: "Refresh test detail" }),
     );
@@ -706,17 +752,18 @@ it("cancels a pre-write detail fetch and holds confirmed changes until the persi
     post.release();
     await waitFor(() => expect(detailReads).toHaveBeenCalledTimes(3));
     await screen.findByText(/Appointment rescheduled/);
+    expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Reschedule" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Cancel appointment" }),
     ).not.toBeInTheDocument();
-    // The server's equivalent ISO revision is the same persisted revision.
+    // ISO revision and minute-only start still match the receipt.
     record = {
       ...record,
       appointment_date: "2026-12-30",
-      appointment_time: "10:00:00",
+      appointment_time: "10:00",
       modified: "2026-12-29T09:00:00.000007",
     };
     await user.click(
@@ -725,11 +772,68 @@ it("cancels a pre-write detail fetch and holds confirmed changes until the persi
     expect(
       await screen.findByRole("button", { name: "Reschedule" }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Saved visit end: 10:50")).toBeInTheDocument();
+    record = {
+      ...record,
+      appointment_date: "2026-12-31",
+      modified: "2026-12-29 09:00:00.000008",
+    };
+    await user.click(
+      screen.getByRole("button", { name: "Refresh test detail" }),
+    );
+    expect(await screen.findByText("2026-12-31")).toBeInTheDocument();
+    expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
   } finally {
     post.release();
     preWriteRead.release();
   }
 });
+
+it.each([
+  ["date", { appointment_date: "2026-12-31" }, "2026-12-31"],
+  ["start", { appointment_time: "10:00:01" }, "10:00:01"],
+  [
+    "cancelled status",
+    { status: "Cancelled", can_cancel: false, can_reschedule: false },
+    "Cancelled",
+  ],
+] as const)(
+  "suppresses saved timing when same-revision detail contradicts the receipt by %s",
+  async (_field, detail, text) => {
+    const writes = vi.fn();
+    server.use(
+      http.post(`${base}reschedule`, () => {
+        writes();
+        record = {
+          ...record,
+          appointment_date: "2026-12-30",
+          appointment_time: "10:00:00",
+          modified: "2026-12-29 09:00:00.000007",
+        };
+        const receipt = { ...result(), visit_end_time: "10:50" };
+        record = { ...record, ...detail };
+        return reply(receipt);
+      }),
+    );
+    const user = userEvent.setup();
+    mount();
+    await user.click(await chooseSlot());
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    const changes = within(
+      screen.getByRole("region", { name: "Appointment changes" }),
+    );
+    await waitFor(() => {
+      expect(changes.getByText(/Appointment rescheduled/)).toBeInTheDocument();
+      expect(changes.queryByText("Loading…")).not.toBeInTheDocument();
+      expect(
+        changes.queryByRole("button", { name: "Reload appointment" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(changes.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(detailReads).toHaveBeenCalledTimes(2);
+  },
+);
 
 it.each(["automatic", "explicit"] as const)(
   "uses a neutral notice and unlocks when %s readback shows a newer revision than the receipt",
@@ -752,6 +856,7 @@ it.each(["automatic", "explicit"] as const)(
           appointment_date: "2026-12-30",
           appointment_time: "10:00:00",
           modified: "2026-12-29 09:00:00.120000",
+          visit_end_time: "10:45",
         });
       }),
     );
@@ -762,6 +867,7 @@ it.each(["automatic", "explicit"] as const)(
       expect(
         await screen.findByText(/details are not up to date yet/),
       ).toBeInTheDocument();
+      expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Reschedule" }),
       ).not.toBeInTheDocument();
@@ -776,6 +882,7 @@ it.each(["automatic", "explicit"] as const)(
     expect(
       screen.queryByText(/Appointment rescheduled to/),
     ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
     expect(screen.getByText("2026-12-31")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reschedule" })).toBeEnabled();
     expect(writes).toHaveBeenCalledTimes(1);
@@ -786,6 +893,9 @@ it("recognizes a lost practitioner move when Marley derives an unselected depart
   record = { ...record, department: undefined };
   const writes = vi.fn();
   server.use(
+    http.post(`${base}availability`, () =>
+      reply({ slots: [{ ...slot, visit_end_time: "10:45" }] }),
+    ),
     http.post(`${base}reschedule`, async ({ request }) => {
       writes(await body(request));
       record = {
@@ -806,6 +916,7 @@ it("recognizes a lost practitioner move when Marley derives an unselected depart
   expect(
     await screen.findByText(/now shows the requested change/),
   ).toBeInTheDocument();
+  expect(screen.queryByText(/Saved visit end:/)).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Reschedule" })).toBeEnabled();
   expect(writes.mock.calls).toEqual([
     [
