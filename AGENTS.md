@@ -11,8 +11,12 @@
   or backend. Resolve sites, hosts, companies, users and master data from
   native configuration and authorized records. Keep test fixtures and UAT
   assumptions out of application logic.
-- If native behavior falls short, explain the gap, impact and alternatives.
-  Get approval before adding a custom rule; test allowed and denied cases.
+- Treat confirmed limitations of Frappe, ERPNext or Marley Health as known
+  issues, not development blockers. Continue with supported native behavior
+  in Clinic UI. Record the gap, user impact, evidence and available alternatives
+  under `docs/assessments/`. Do not mark unsupported behavior as passed.
+- Get approval before adding a custom rule or workaround. Test both allowed
+  and denied cases.
 - Before removing an existing guard, verify that the replacement preserves
   access controls, patient privacy, accounting and stock accuracy, and
   protection against duplicate transactions.
