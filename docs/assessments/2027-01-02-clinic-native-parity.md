@@ -141,6 +141,45 @@ This does not test lock behavior. A cumulative release must account for
 the separate photo package and verify it on all serving processes; a
 Clinic UI asset or package replacement alone is not that release.
 
+### Candidate `44033a8` and post-upgrade source review
+
+The build from the Git archive matched the tested native build byte for
+byte across all ten generated files. The proposed packages contain 306
+Clinic UI files (296 tracked plus the ten generated files) and 89 runtime
+photo files. The changed source set includes 16 Clinic UI files and two
+photo files relative to the running generation. There is no DocType or
+patch change. The folder setup hooks do not justify a general migration.
+
+Read-only inspection found the current Python package locations and file
+inventories on backend, worker and scheduler, and verified the web assets
+on the original site. All five current service images were still present
+and their boot times and configuration fingerprints matched the earlier
+observation. Four private HTTPS routes returned 200 and seven served
+assets matched. This checks the **source**, not candidate deployment.
+
+An online backup captured a transactional database dump and the site
+archive. Both archive passes agreed. The 59 monitored values matched
+before and after. Reopening with the original pinned checks found 895
+base tables, six sequences and 71 archive members. The first independent
+verification stopped on a truncated reference value in the verifier;
+both archived configuration files independently matched the pre-existing
+source pins. The backup was not regenerated or edited. The corrected
+verifier checked its reference values against the original operator
+sources. All 13 offline tests passed. Reopening the same archive set
+without a database connection verified the two external digests, four
+artifacts, 59 observation bindings, database inventory and complete
+compressed streams, including all 71 site members. The observation
+bindings do not prove that a restored database reproduces those values.
+
+No writers were stopped. The capture does not freeze the queue, establish
+a single consistency point across storage, or prove restoration. The
+previous recovery kit predates the schema upgrade and must not be used.
+Before any service interruption, qualify the current post-upgrade
+generation as the only possible code fallback, including its timed startup
+guard and isolated route, and review a fresh writer-excluded backup plan.
+Any data drift or unknown write outcome requires reconciliation before
+considering fallback. No replacement services were started.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
