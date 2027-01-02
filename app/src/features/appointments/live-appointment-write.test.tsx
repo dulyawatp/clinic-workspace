@@ -89,6 +89,9 @@ function serveBooking() {
   server.use(
     http.get(LINK, ({ request }) => reply(Object.fromEntries(new URL(request.url).searchParams))),
     http.post(LINK, async ({ request }) => reply(await request.json() as Record<string, unknown>)),
+    http.get("/api/resource/Appointment%20Type", () => HttpResponse.json({
+      data: [{ name: "Doctor Visit", default_duration: 20 }],
+    })),
     http.post(AVAILABILITY, () => HttpResponse.json({
       message: { slot_details: [{
         avail_slot: [{ from_time: "10:15:00", to_time: "10:35:00" }],
@@ -109,7 +112,7 @@ async function fillBooking(user: ReturnType<typeof userEvent.setup>) {
   }
   await user.type(screen.getByLabelText("วันที่"), nativeBooking.appointment_date);
   const slot = await screen.findByRole("option", { name: "10:15–10:35 · Exam Room One" });
-  await user.selectOptions(screen.getByRole("combobox", { name: "เวลา" }), slot);
+  await user.selectOptions(screen.getByRole("combobox", { name: "ช่วงเวลาในตารางแพทย์" }), slot);
   return screen.getByRole("button", { name: "ยืนยันการจอง" });
 }
 
@@ -271,7 +274,7 @@ it("names availability when slots are denied, clearing stale choices and confirm
   await user.type(date, "2026-11-26");
   expect(await screen.findByText("บัญชีของคุณไม่สามารถดูเวลาว่างสำหรับการจองนี้ได้")).toBeVisible();
   expect(screen.queryByRole("option", { name: "10:15–10:35 · Exam Room One" })).not.toBeInTheDocument();
-  expect(screen.getByRole("combobox", { name: "เวลา" })).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "ช่วงเวลาในตารางแพทย์" })).toHaveValue("");
   expect(submit).toBeDisabled();
   expect(screen.queryByText(/secret traceback/)).not.toBeInTheDocument();
 });

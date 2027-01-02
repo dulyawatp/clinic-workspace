@@ -1,0 +1,39 @@
+# Native visit times
+
+**Goal:** distinguish offered windows, estimated visit ends and the end
+derived from a saved appointment. A slot is not a promise that a visit
+of any duration will fit. Keep native writes and authorization unchanged.
+
+## Reception booking and Checkout
+
+- [x] Test `app/src/transport/native/appointment-booking.test.ts` first.
+  In the sibling transport, use Frappe's list endpoint filtered by exact
+  Appointment Type name with only name and default duration. Require one
+  matching row. Do not infer an estimate from an unavailable type.
+  Test canceled queries, a 15-minute grid with a saved 30-minute visit,
+  invalid data and day boundaries. Match date and normalized start before
+  showing a saved end; missing timing does not invalidate a successful write.
+- [x] Test `app/src/features/reception/AppointmentBooking.test.tsx` first.
+  Update the shared form and TH/EN catalogs. Keep queue windows distinct
+  from timed starts. Scope reads to the active session and type. Do not
+  send preview data in the write. Show the saved result if it differs.
+- [x] Run the two tests with `pnpm --filter @clinic/app test` using paths
+  relative to `app`, plus `src/features/reception/checkout.test.tsx` and
+  `src/features/reception/booking-return.test.tsx`. Review the diff,
+  typecheck and run app tests. Check a native build outside tracked files.
+- [ ] Private UAT after release qualification: compare the estimate and
+  resulting native date, start, duration and end. Include adjacent,
+  later-conflicting, interrupted and closing-time cases. Read back before
+  retrying any uncertain result.
+
+## Separate reschedule follow-up
+
+`runtime/reception_appointment_actions.py:287–305` preserves an existing
+duration when present. Do not assume the current type default replaces
+that duration. For practitioner moves, check duration readability before
+any projection, distinguish check-in from timed entries and bind actual
+timing to the saved revision. Never add duration to the client write.
+`reception-appointment-changes.ts:290–382` rejects unknown receipt keys;
+an unsolicited response change could make an older client report a
+successful move as uncertain. Test compatibility with an already open
+tab. Leave department, service-unit moves and cancellation unaffected.

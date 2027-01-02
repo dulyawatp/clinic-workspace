@@ -11,7 +11,9 @@ import {
   AppointmentBookingError,
   createPractitionerAppointment,
   listPractitionerSlots,
+  readAppointmentTypeDuration,
   searchBookingLinks,
+  visitEndTime,
   type BookedAppointment,
   type BookingLinkOption,
   type PractitionerBookingLinkField,
@@ -39,6 +41,12 @@ const statusKeys = {
   "No Show": "status.noShow",
 } satisfies Record<BookedAppointment["status"], string>;
 
+type BookingConfirmation = {
+  receipt: BookedAppointment;
+  timed: boolean;
+  durationChanged: boolean;
+};
+
 export function AppointmentBooking() {
   const { session, authGeneration } = useSession();
   return nativeTransportEnabled() && session?.mode === "live"
@@ -56,6 +64,7 @@ function AppointmentBookingForm() {
   const [open, setOpen] = useState(params.get("book") === "1" && enabled);
   const dateId = useId();
   const timeId = useId();
+  const timeNoteId = useId();
   const [selected, setSelected] = useState<Partial<Record<PractitionerBookingLinkField, BookingLinkOption>>>({});
   const [date, setDate] = useState(() => {
     const suggested = params.get("date");
@@ -63,9 +72,10 @@ function AppointmentBookingForm() {
   });
   const [slotId, setSlotId] = useState("");
   const dispatched = useRef(false);
-  const [saving, setSaving] = useState(false);
+  const [pendingBooking, setPendingBooking] = useState<{ duration: number | null | undefined } | null>(null);
+  const saving = pendingBooking !== null;
   const [failure, setFailure] = useState<AppointmentBookingError | null>(null);
-  const [booked, setBooked] = useState<BookedAppointment | null>(null);
+  const [booked, setBooked] = useState<BookingConfirmation | null>(null);
 
   // Permission can change without a new auth generation. Require an explicit
   // reopen and fresh selections, without touching a dispatched write or its outcome.
@@ -104,6 +114,25 @@ function AppointmentBookingForm() {
   });
   const slotOptions = new Map(slots.isSuccess ? slots.data.map((slot) => [JSON.stringify(slot), slot]) : []);
   const slot = slotOptions.get(slotId);
+  const selectedType = open && enabled ? appointment_type?.id : undefined;
+  const typeDuration = useQuery({
+    queryKey: ["native-appointment-booking-type-duration", authGeneration, selectedType],
+    queryFn: selectedType ? ({ signal }) => readAppointmentTypeDuration(selectedType, signal) : skipToken,
+    retry: false,
+    gcTime: 0,
+  });
+  const timed = slot?.appointment_based_on_check_in === 0;
+  // Keep the dispatch preview on screen while the POST is pending. Reads may
+  // still finish, so the latest value is ready if native validation rejects it.
+  const duration = pendingBooking ? pendingBooking.duration
+    : typeDuration.isPending ? undefined : typeDuration.data ?? null;
+  const estimatedEnd = slot && timed && duration != null
+    ? visitEndTime(slot.appointment_time, duration)
+    : null;
+  const timingNote = !slot ? null
+    : !timed ? t("appointmentWrite.queueWindow")
+    : estimatedEnd ? t("appointmentWrite.estimatedEnd", { time: estimatedEnd })
+    : duration === undefined ? null : t("appointmentWrite.estimateUnavailable");
   const save = availability && slot
     ? () => createPractitionerAppointment({
       ...availability.appointment,
@@ -126,12 +155,15 @@ function AppointmentBookingForm() {
     event.preventDefault();
     if (!enabled || dispatched.current || failure?.reason === "uncertain" || !save) return;
     dispatched.current = true;
-    setSaving(true);
+    setPendingBooking({ duration });
     setFailure(null);
     setBooked(null);
     try {
-      const result = await save();
-      setBooked(result);
+      const receipt = await save();
+      setBooked({
+        receipt, timed,
+        durationChanged: estimatedEnd !== null && receipt.savedDuration !== undefined && receipt.savedDuration !== duration,
+      });
       setDate("");
       setSlotId("");
       setSelected({});
@@ -140,7 +172,7 @@ function AppointmentBookingForm() {
       setFailure(error instanceof AppointmentBookingError ? error : new AppointmentBookingError("uncertain"));
     } finally {
       dispatched.current = false;
-      setSaving(false);
+      setPendingBooking(null);
       // Best-effort refresh is not reconciliation of an uncertain POST.
       void queryClient.invalidateQueries({ queryKey: ["live-appointments"] });
       void queryClient.invalidateQueries({ queryKey: ["live-appointment"] });
@@ -161,8 +193,14 @@ function AppointmentBookingForm() {
       {booked && (
         <p role="status" className="appointment-write-success">
           {t("appointmentWrite.booked")}{" "}
-          <Link className="live-appointment-link" to={ROUTES.appointment(booked.id)}>{booked.id}</Link>
-          {" · "}{t(statusKeys[booked.status])}
+          <Link className="live-appointment-link" to={ROUTES.appointment(booked.receipt.id)}>{booked.receipt.id}</Link>
+          {" · "}{t(statusKeys[booked.receipt.status])}
+          {booked.timed && booked.receipt.savedEndTime && (
+            <><br /><span>{t("appointmentWrite.savedEnd", { time: booked.receipt.savedEndTime })}</span></>
+          )}
+          {booked.durationChanged && (
+            <><br /><span>{t("appointmentWrite.durationChanged")}</span></>
+          )}
         </p>
       )}
       {failure && (
@@ -198,8 +236,9 @@ function AppointmentBookingForm() {
                 }} />
             </label>
             <div className="appointment-write-inline">
-              <label htmlFor={timeId}>{t("appointment.time")}</label>
+              <label htmlFor={timeId}>{t("appointmentWrite.scheduleWindow")}</label>
               <select id={timeId} value={slot ? slotId : ""} required
+                aria-describedby={timingNote ? timeNoteId : undefined}
                 disabled={saving || slotOptions.size === 0} onChange={(event) => setSlotId(event.target.value)}>
                 <option value="">{t("patientWrite.select")}</option>
                 {[...slotOptions].map(([id, option]) => (
@@ -209,6 +248,7 @@ function AppointmentBookingForm() {
                   </option>
                 ))}
               </select>
+              {timingNote && <p id={timeNoteId} className="appointment-write-note" role="status">{timingNote}</p>}
               {!availability ? <p>{t("appointmentWrite.slotPrompt")}</p> :
                 slots.isPending ? <p role="status">{t("common.loading")}</p> :
                 slots.isError ? <p role="alert">{t(

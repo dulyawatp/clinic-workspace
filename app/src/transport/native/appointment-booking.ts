@@ -26,7 +26,12 @@ export type DepartmentBooking = Record<"patient" | "company" | "department" | "a
 };
 
 const bookingStatuses = ["Scheduled", "Open", "Confirmed", "No Show"] as const;
-export type BookedAppointment = { id: string; status: (typeof bookingStatuses)[number] };
+export type BookedAppointment = {
+  id: string;
+  status: (typeof bookingStatuses)[number];
+  savedDuration?: number;
+  savedEndTime?: string;
+};
 
 export class AppointmentBookingError extends Error {
   constructor(public reason: "denied" | "validation" | "uncertain", public detail?: string) {
@@ -38,6 +43,61 @@ const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "";
+
+type Clock = { hours: number; minutes: number; seconds: number };
+const pad2 = (value: number): string => String(value).padStart(2, "0");
+
+function parseClock(value: unknown): Clock | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return null;
+  const hours = Number(match[1]), minutes = Number(match[2]);
+  const seconds = match[3] === undefined ? 0 : Number(match[3]);
+  if (hours > 23 || minutes > 59 || seconds > 59) return null;
+  return { hours, minutes, seconds };
+}
+
+const clockText = ({ hours, minutes, seconds }: Clock): string =>
+  `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+
+export function visitEndTime(start: string, duration: number): string | null {
+  if (!Number.isSafeInteger(duration) || duration <= 0) return null;
+  const clock = parseClock(start);
+  if (!clock || clock.seconds !== 0) return null;
+  const end = clock.hours * 60 + clock.minutes + duration;
+  if (end >= 24 * 60) return null;
+  return `${pad2(Math.floor(end / 60))}:${pad2(end % 60)}`;
+}
+
+const positiveMinutes = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+const APPOINTMENT_TYPE = "Appointment Type";
+
+export async function readAppointmentTypeDuration(name: string, signal?: AbortSignal): Promise<number | null> {
+  if (!text(name)) return null;
+  const params = new URLSearchParams({
+    fields: JSON.stringify(["name", "default_duration"]),
+    filters: JSON.stringify([["name", "=", name]]),
+    limit_page_length: "2",
+  });
+  try {
+    signal?.throwIfAborted();
+    const response = await fetch(`/api/resource/${encodeURIComponent(APPOINTMENT_TYPE)}?${params}`, {
+      credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { accept: "application/json" }, signal,
+    });
+    if (!response.ok) return null;
+    const body: unknown = await response.json();
+    if (!record(body) || !Array.isArray(body.data) || body.data.length !== 1) return null;
+    const [row] = body.data;
+    if (!record(row) || row.name !== name || !positiveMinutes(row.default_duration)) return null;
+    return row.default_duration;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+}
 
 export async function searchBookingLinks(field: PractitionerBookingLinkField, query: string, signal: AbortSignal, context?: { department?: string; appointment_for?: "Practitioner" | "Department" }): Promise<BookingLinkOption[]> {
   const args = {
@@ -256,5 +316,19 @@ async function createAppointment(input: DepartmentBooking | (BookingContext & { 
       doc.name !== doc.name.trim() || /^(?:\.|\.\.)$|[\u0000-\u001f\u007f]/.test(doc.name)) {
     throw new AppointmentBookingError("uncertain");
   }
-  return { id: doc.name, status };
+  const booked: BookedAppointment = { id: doc.name, status };
+  if (appointmentFor === "Practitioner") {
+    const submittedStart = parseClock(input.appointment_time);
+    const savedStart = parseClock(doc.appointment_time);
+    const duration = doc.duration;
+    const checkIn = doc.appointment_based_on_check_in;
+    if ((checkIn === undefined || checkIn === 0) &&
+        text(doc.appointment_date) && doc.appointment_date === input.appointment_date &&
+        submittedStart && savedStart && clockText(submittedStart) === clockText(savedStart) &&
+        positiveMinutes(duration)) {
+      const savedEndTime = visitEndTime(clockText(savedStart), duration);
+      if (savedEndTime) return { ...booked, savedDuration: duration, savedEndTime };
+    }
+  }
+  return booked;
 }

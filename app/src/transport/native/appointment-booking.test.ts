@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../test/msw/server";
-import { createDepartmentAppointment, createPractitionerAppointment, listPractitionerSlots, searchBookingLinks } from "./appointment-booking";
+import { createDepartmentAppointment, createPractitionerAppointment, listPractitionerSlots, readAppointmentTypeDuration, searchBookingLinks, visitEndTime } from "./appointment-booking";
 
 vi.mock("./session", () => ({ nativeCsrfToken: () => "token" }));
 
@@ -9,7 +9,7 @@ const context = { patient: "PAT-1", company: "Clinic", department: "Cardiology",
 const input = { practitioner: "DOC-1", date: "2099-01-01", appointment: context };
 const method = "http://localhost:5173/api/method/healthcare.healthcare.doctype.patient_appointment.patient_appointment.get_availability_data";
 
-afterEach(() => server.resetHandlers());
+afterEach(() => { server.resetHandlers(); vi.restoreAllMocks(); });
 
 describe("native practitioner booking", () => {
   it("enriches only practitioner IDs without native human labels using one bounded resource list", async () => {
@@ -150,8 +150,222 @@ describe("native practitioner booking", () => {
     expect(await createDepartmentAppointment(department)).toEqual({ id: "APT-1", status: "Scheduled" });
     expect(body).toEqual({ ...department, appointment_for: "Department" });
     const practitioner = { ...context, practitioner: "DOC-1", appointment_date: "2099-01-01", slot: { appointment_time: "10:00:00", end_time: "10:30:00", duration: 30, service_unit: "", appointment_based_on_check_in: 0 as const, add_video_conferencing: 0 as const } };
-    expect(await createPractitionerAppointment(practitioner)).toEqual({ id: "APT-1", status: "Scheduled" });
+    expect(await createPractitionerAppointment(practitioner)).toEqual({ id: "APT-1", status: "Scheduled", savedDuration: 30, savedEndTime: "10:30" });
     await createPractitionerAppointment({ ...practitioner, duration: 45 });
     expect(body.duration).toBe(45);
+  });
+});
+
+const appointmentTypeUrl = "http://localhost:5173/api/resource/Appointment%20Type";
+
+describe("native appointment type duration", () => {
+  it("reads only name and default_duration from a same-origin uncached resource list for the exact name", async () => {
+    const signal = new AbortController().signal;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({
+      data: [{ name: "Consult", default_duration: 30, patient: "PRIVATE" }],
+    }), { headers: { "content-type": "application/json" } }));
+    expect(await readAppointmentTypeDuration("Consult", signal)).toBe(30);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url.split("?")[0]).toBe("/api/resource/Appointment%20Type");
+    const params = new URL(url, "http://localhost:5173").searchParams;
+    expect(JSON.parse(params.get("fields")!)).toEqual(["name", "default_duration"]);
+    expect(JSON.parse(params.get("filters")!)).toEqual([["name", "=", "Consult"]]);
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init).toMatchObject({ credentials: "same-origin", cache: "no-store", redirect: "error", signal });
+  });
+
+  it("returns the duration from one exact matching resource row", async () => {
+    let method: string | undefined;
+    server.use(http.get(appointmentTypeUrl, ({ request }) => {
+      method = request.method;
+      return HttpResponse.json({ data: [{ name: "Consult", default_duration: 45 }] });
+    }));
+    expect(await readAppointmentTypeDuration("Consult")).toBe(45);
+    expect(method).toBe("GET");
+  });
+
+  it.each<[string, unknown, number]>([
+    ["missing rows", { data: [] }, 200],
+    ["more than one matching row", { data: [{ name: "Consult", default_duration: 30 }, { name: "Consult", default_duration: 45 }] }, 200],
+    ["a different name", { data: [{ name: "Other", default_duration: 30 }] }, 200],
+    ["missing duration", { data: [{ name: "Consult" }] }, 200],
+    ["zero duration", { data: [{ name: "Consult", default_duration: 0 }] }, 200],
+    ["negative duration", { data: [{ name: "Consult", default_duration: -30 }] }, 200],
+    ["fractional duration", { data: [{ name: "Consult", default_duration: 30.5 }] }, 200],
+    ["string duration", { data: [{ name: "Consult", default_duration: "30" }] }, 200],
+    ["malformed row", { data: ["Consult"] }, 200],
+    ["malformed body", { message: "no data" }, 200],
+    ["server error", { exc: "boom" }, 500],
+    ["denied", {}, 403],
+    ["unauthorized", {}, 401],
+    ["not found", {}, 404],
+  ])("returns null for %s", async (_label, body, status) => {
+    server.use(http.get(appointmentTypeUrl, () => HttpResponse.json(body as Record<string, unknown>, { status })));
+    expect(await readAppointmentTypeDuration("Consult")).toBeNull();
+  });
+
+  it("returns null without requesting for a blank name", async () => {
+    let requests = 0;
+    server.use(http.get(appointmentTypeUrl, () => { requests++; return HttpResponse.json({ data: [{ name: "Consult", default_duration: 30 }] }); }));
+    expect(await readAppointmentTypeDuration("")).toBeNull();
+    expect(await readAppointmentTypeDuration("   ")).toBeNull();
+    expect(requests).toBe(0);
+  });
+
+  it("propagates cancellation", async () => {
+    const controller = new AbortController();
+    server.use(http.get(appointmentTypeUrl, () => {
+      controller.abort();
+      return HttpResponse.error();
+    }));
+    await expect(readAppointmentTypeDuration("Consult", controller.signal)).rejects.toBeDefined();
+  });
+});
+
+describe("visit end time", () => {
+  const cases: Array<[string, number, string | null]> = [
+    ["9:00", 30, "09:30"],
+    ["09:00", 30, "09:30"],
+    ["9:00:00", 90, "10:30"],
+    ["09:00:00", 1, "09:01"],
+    ["00:00", 1, "00:01"],
+    ["23:30", 29, "23:59"],
+    ["23:30", 30, null],
+    ["23:59:00", 1, null],
+    ["9:00", 0, null],
+    ["9:00", -5, null],
+    ["9:00", 1.5, null],
+    ["9:00", Number.NaN, null],
+    ["9:00", Number.POSITIVE_INFINITY, null],
+    ["24:00", 30, null],
+    ["09:60", 30, null],
+    ["9:5", 30, null],
+    ["09:00:30", 30, null],
+    ["09:00:00:00", 30, null],
+    ["", 30, null],
+    ["noon", 30, null],
+  ];
+  it.each(cases)("visitEndTime(%s, %s) -> %s", (start, duration, expected) => {
+    expect(visitEndTime(start, duration)).toBe(expected);
+  });
+});
+
+const appointmentUrl = "http://localhost:5173/api/resource/Patient%20Appointment";
+
+describe("native practitioner saved duration", () => {
+  const baseSlot = (appointment_time = "09:00:00", duration = 15) => ({
+    appointment_time, end_time: "09:15:00", duration, service_unit: "",
+    appointment_based_on_check_in: 0 as const, add_video_conferencing: 1 as const,
+  });
+  const bookingWithSlot = (slot: ReturnType<typeof baseSlot>) => ({
+    ...context, practitioner: "DOC-1", appointment_date: "2099-01-01", slot,
+  });
+
+  it("reports receipt duration and end time, not the shorter slot, for practitioner booking", async () => {
+    let saved: Record<string, unknown> = {};
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      saved = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...saved, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled",
+        appointment_date: "2099-01-01", appointment_time: "09:00:00", duration: 30,
+      } });
+    }));
+    const booked = await createPractitionerAppointment(bookingWithSlot(baseSlot("9:00:00", 15)));
+    expect(booked).toEqual({ id: "APT-1", status: "Scheduled", savedDuration: 30, savedEndTime: "09:30" });
+    expect(saved.duration).toBe(15);
+    expect(saved.appointment_time).toBe("9:00:00");
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["a drifted date", { appointment_date: "2099-01-02" }],
+    ["a drifted start", { appointment_time: "09:15:00" }],
+    ["a malformed start", { appointment_time: "not-a-time" }],
+    ["a missing date", { appointment_date: undefined }],
+    ["a missing duration", { duration: undefined }],
+    ["a zero duration", { duration: 0 }],
+    ["a fractional duration", { duration: 30.5 }],
+    ["a string duration", { duration: "30" }],
+  ])("omits both saved fields for %s", async (_label, overrides) => {
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...body, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled", ...overrides,
+      } });
+    }));
+    expect(await createPractitionerAppointment(bookingWithSlot(baseSlot()))).toEqual({ id: "APT-1", status: "Scheduled" });
+  });
+
+  it.each<[string, unknown]>([
+    ["missing", undefined],
+    ["explicit native timed zero", 0],
+  ])("reports saved timing when the receipt check-in flag is %s", async (_label, flag) => {
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...body, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled",
+        appointment_date: "2099-01-01", appointment_time: "09:00:00", duration: 30,
+        appointment_based_on_check_in: flag,
+      } });
+    }));
+    expect(await createPractitionerAppointment(bookingWithSlot(baseSlot()))).toEqual({
+      id: "APT-1", status: "Scheduled", savedDuration: 30, savedEndTime: "09:30",
+    });
+  });
+
+  it("suppresses saved timing when a timed practitioner receipt says queue", async () => {
+    let saved: Record<string, unknown> = {};
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      saved = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...saved, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled",
+        appointment_date: "2099-01-01", appointment_time: "09:00:00", duration: 30,
+        appointment_based_on_check_in: 1,
+      } });
+    }));
+    const booked = await createPractitionerAppointment(bookingWithSlot(baseSlot()));
+    expect(booked).toEqual({ id: "APT-1", status: "Scheduled" });
+    expect(saved.appointment_based_on_check_in).toBe(0);
+    expect(saved.duration).toBe(15);
+  });
+
+  it.each<[string, unknown]>([
+    ["string zero", "0"],
+    ["null", null],
+    ["two", 2],
+    ["boolean", true],
+  ])("suppresses saved timing for malformed receipt check-in flag %s", async (_label, flag) => {
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...body, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled",
+        appointment_date: "2099-01-01", appointment_time: "09:00:00", duration: 30,
+        appointment_based_on_check_in: flag,
+      } });
+    }));
+    expect(await createPractitionerAppointment(bookingWithSlot(baseSlot()))).toEqual({ id: "APT-1", status: "Scheduled" });
+  });
+
+  it("omits both saved fields when the receipt visit crosses midnight", async () => {
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...body, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled",
+        appointment_date: "2099-01-01", appointment_time: "23:50:00", duration: 30,
+      } });
+    }));
+    const booked = await createPractitionerAppointment(bookingWithSlot(baseSlot("23:50:00", 15)));
+    expect(booked).toEqual({ id: "APT-1", status: "Scheduled" });
+  });
+
+  it("does not report saved duration from a Department receipt", async () => {
+    server.use(http.post(appointmentUrl, async ({ request }) => {
+      const body = await request.json() as Record<string, unknown>;
+      return HttpResponse.json({ data: {
+        ...body, doctype: "Patient Appointment", name: "APT-1", status: "Scheduled", duration: 30,
+      } });
+    }));
+    const department = { ...context, appointment_date: "2099-01-01", appointment_time: "10:00:00" };
+    expect(await createDepartmentAppointment(department)).toEqual({ id: "APT-1", status: "Scheduled" });
   });
 });

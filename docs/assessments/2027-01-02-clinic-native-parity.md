@@ -81,6 +81,28 @@ starts, silently shorten the visit or automatically retry a rejected
 booking. Whether a visit may extend beyond a schedule boundary remains
 unverified.
 
+### Booking response format
+
+The installed Frappe v1 list handler uses `frappe.client.get_list` and
+the create handler returns the inserted Document. Both Appointment Type
+`default_duration` and Patient Appointment `duration` are Int fields.
+The latter fetches from `appointment_type.default_duration`.
+Serializing two unsaved synthetic appointments through the installed
+JSON handler returned `9:15:00` for 09:15 and numeric check-in flags
+`0` and `1`. No database writes occurred. This checks the shape, not
+field visibility for a staff session or the result of a real insertion.
+
+### Cumulative release preflight
+
+The existing site's folder metadata matched `Home` and `Home/Lab Reports`
+with no conflicting sibling. The bootstrap Guest session was denied a
+File list; the check used only database metadata for these two paths,
+not a staff authorization test. No hook, migration or folder creation
+ran. The site had at most two positive Bin rows per item/company and
+three Company permission rows per user. This does not exercise high
+cardinality, prove fresh installation or qualify deployment. The
+previous backup verification is not a fresh backup for another cutover.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
