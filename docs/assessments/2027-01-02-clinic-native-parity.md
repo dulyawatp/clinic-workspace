@@ -229,6 +229,42 @@ correct at runtime, or the candidate has passed UAT. The online backup
 and this read-only observation cannot replace the writer-excluded
 backup required for transition.
 
+### January 3 — hook loading and writer exposure
+
+The only hook registration changes are `after_install` and `after_migrate`
+for the lab report folder. Installed Frappe uses `get_hooks(app_name=name)`
+for installation and `get_hooks("after_migrate", app_name=app)` during
+migration. Both take the app-specific loader, not the aggregate
+`app_hooks` cache. Neither lifecycle action is part of this release.
+No `.pyc` files were found under either running package on the three
+Python roles. This is not a candidate import test. No cache was cleared.
+
+Network inspection from the containers and bridges identified three
+distinct networks. The old two-network check omits the relay's separate
+bridge. The internal bridge had all five infrastructure and five source
+roles. The two other bridges had only the backend and only the relay,
+respectively. No unexpected running container held a writable mount of
+the checked shared volumes. The relay itself had a writable sites mount.
+
+The backend listened on all IPv4 interfaces inside its network namespace.
+This does not establish external reachability, but stopping the relay
+alone cannot prove writer exclusion. The revised offline model checks
+all three bridges during normal service, drain, isolation and recovery.
+Eleven recovery tests and thirteen archive tests passed. The model
+does not measure incoming traffic or detect in-flight requests.
+
+Frappe's native maintenance check precedes API dispatch. The maintenance
+flag was absent and `allow_reads_during_maintenance` evaluated to false.
+Request-time site configuration is cached for
+60 seconds; changing a flag would not prove that every worker had seen
+it or that earlier requests had finished. Prefer independently verified
+network isolation and request draining. No configuration was changed.
+
+One warm read-only check of the running source, 59 observations and
+routes took 3.936 seconds. It did not measure a cold boot, isolation,
+backup comparison, independent review or marker publication. It is not
+evidence that recovery fits the 90-second deadline.
+
 ## Local verification — not a site acceptance run
 
 Chrome exercised the editor against the Python endpoint test harness,
